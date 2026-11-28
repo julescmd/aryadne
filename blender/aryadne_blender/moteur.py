@@ -245,7 +245,7 @@ class Moteur:
                 vues = {nom: np.frombuffer(m, dtype=dt, count=nb, offset=off) for nom, (off, dt, nb) in decalages.items()}
                 remplir(vues)
                 del vues
-                m.flush()
+                # Pas de flush : le moteur projette le même fichier, il lit la mémoire, pas le disque
             finally:
                 m.close()
             os.close(fd)

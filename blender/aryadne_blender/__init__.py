@@ -60,6 +60,7 @@ class Obj:
         self.montre = False  # Blender ne le dessine plus : c'est l'image du moteur qui le montre
         self.depuis = 0.0  # moment où le moteur l'a reçu
         self.stats = {}
+        self.ptr = 0  # identité de l'objet Blender (un nouvel objet peut reprendre le numéro)
 
 
 class Etat:
@@ -95,6 +96,12 @@ def exe_par_defaut():
 
 def chemin_exe():
     return os.environ.get("ARYADNE_MOTEUR") or bpy.path.abspath(prefs().chemin) or exe_par_defaut()
+
+
+def ident(o):
+    """Identité de l'objet dans la session (gardée par annuler ; un nouvel objet en a une autre,
+    même s'il reprend la mémoire ou le numéro d'un objet supprimé)."""
+    return getattr(o, "session_uid", None) or o.as_pointer()
 
 
 def est_lourd(o):
@@ -272,7 +279,11 @@ def maj_lourd(self, context):
         if not G.actif() and prefs().demarrage_auto:
             demarrer()
         if G.actif():
-            ob = G.objets.setdefault(o.aryadne_uid, Obj(o.aryadne_uid))
+            ob = G.objets.get(o.aryadne_uid)
+            if ob is None or ob.ptr != ident(o):
+                # Un nouvel objet (même s'il reprend le numéro d'un objet supprimé)
+                ob = G.objets[o.aryadne_uid] = Obj(o.aryadne_uid)
+                ob.ptr = ident(o)
             ob.nom = o.name
             ob.sale = True
     else:
@@ -405,6 +416,12 @@ def synchroniser():
             if ob is None:
                 ob = G.objets[uid] = Obj(uid)
             ob.nom = o.name
+            nouveau = ob.ptr != ident(o)
+            if nouveau:
+                # Un nouvel objet qui reprend le numéro d'un objet supprimé : l'empreinte dira
+                # s'il faut renvoyer
+                ob.ptr = ident(o)
+                ob.sale = True
             mode = o.mode
             if mode not in ("OBJECT", "EDIT"):
                 # Sculpture, peinture : Blender dessine lui-même (le modificateur s'y appliquerait)
@@ -422,6 +439,10 @@ def synchroniser():
                 if emp is None or emp != ob.empreinte or ob.version_moteur == 0:
                     if ob.version_moteur > 0 and emp is not None:
                         journal.log("changé", objet=o.name)
+                    if nouveau and ob.montre and emp != ob.empreinte:
+                        # Pas la même géométrie : Blender le dessine jusqu'à la nouvelle image
+                        ob.montre = False
+                        montrer_blender(o)
                     dg = dg or bpy.context.evaluated_depsgraph_get()
                     envoyer(o, ob, dg)
             if ob.montre and not cache_en_place(o):

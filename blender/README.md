@@ -27,6 +27,10 @@ Décocher la case, arrêter le moteur ou désactiver l'extension rend la main à
 
 ## Bon à savoir
 
-- En mode édition, sculpture ou peinture, Blender dessine l'objet lui-même.
+- Blender continue de dessiner l'objet jusqu'à ce que la première image du moteur soit là : rien ne disparaît en l'activant.
+- Pendant que la vue bouge, l'image arrive d'abord en petit (plus vite), puis en grand dès que la vue s'arrête. En attendant, la dernière image suit la caméra et les objets déplacés.
+- En mode édition, sculpture ou peinture, Blender dessine l'objet lui-même. En sortant du mode édition, l'objet est renvoyé au moteur seulement s'il a changé, sans bloquer Blender.
+- Si le moteur s'arrête, il redémarre tout seul et un message le dit.
 - En Material Preview et Rendered, l'objet lourd garde l'ombrage Solid du moteur pour l'instant. Le rendu final (F12) n'est pas touché.
-- Les limites et le fonctionnement sont détaillés dans `docs/technique/blender.md`.
+- **Journal de débogage** (préférences de l'extension) : chaque étape de chaque image et chaque envoi, avec leurs temps, dans la console de Blender (Fenêtre > Afficher la console système sous Windows ; lancer Blender depuis un terminal sous Linux et macOS).
+- Ce qui est pareil que Blender, ce qui ne l'est pas encore, les mesures et le fonctionnement : `docs/technique/blender.md`.

@@ -208,7 +208,9 @@ def envoyer(moteur, ident, obj, depsgraph, attendre=False, **champs):
                 emp[0] = empreinte_de(me, v["sommets_pos"], v["coins"])
 
         champs = dict(champs, sommets=nv, triangles=nt, coins=nc, faces=nf)
+        t2 = time.perf_counter()
         r = moteur.envoyer_maillage(ident, remplir, t, champs, attendre=attendre)
+        mesures["fichier_ms"] = round((time.perf_counter() - t2) * 1000.0 - mesures.get("lecture_ms", 0.0), 1)
     finally:
         fin()
     mesures["triangles"] = nt
