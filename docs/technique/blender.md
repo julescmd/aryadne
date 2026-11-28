@@ -109,7 +109,7 @@ Par image : `attente_moteur` (la demande attendait dans le moteur), `rendu`, `re
 - **Ombrage Solid** lu à chaque dessin dans `space_data.shading` : Studio (les lumières du studio choisi, lues dans les préférences, y compris « éclairage dans le monde » et sa rotation), MatCap (le fichier EXR du matcap, passes diffuse et spéculaire, avec le miroir), Flat.
 - **Couleurs** : Material (couleur d'affichage `diffuse_color`, rugosité et métal de chaque emplacement, par triangle), Object, Single. Texture, Attribute et Vertex prennent la couleur des matériaux.
 - **Faces arrière** (backface culling), **rayons X** avec leur opacité, **reflets spéculaires** on/off.
-- **Overlay Wireframe** : arêtes réelles du maillage (pas les diagonales de triangulation), couleurs du thème (noir, orange si choisi, jaune si actif), avec l'opacité de l'overlay.
+- **Overlay Wireframe et ombrage Fil de fer** : arêtes réelles du maillage (pas les diagonales de triangulation), couleurs du thème (noir, orange si choisi, jaune si actif), avec l'opacité de l'overlay. En fil de fer, les lignes restent pleines avec les rayons X (avant, elles prenaient l'opacité des faces et disparaissaient).
 - **Profondeur** : identique à celle de Blender, au pixel près (essai `profondeur`).
 - **Silhouette** : triangles testés au centre du pixel, bord adouci comme l'anticrénelage de la vue.
 - **Contour** de sélection : épaisseur selon le thème et la taille de l'interface, adouci, couleurs du thème, pâle derrière les objets de Blender, lisse même pendant le mouvement.
@@ -125,7 +125,7 @@ Par image : `attente_moteur` (la demande attendait dans le moteur), `rendu`, `re
 
 - **Cavity** (cavité) : pas encore rendue.
 - **Couleur Random** : la teinte de chaque objet vient d'un hachage de son nom, pas du même que Blender. Les couleurs diffèrent.
-- **Seuil du fil de fer** (`wireframe_threshold`) : toutes les arêtes réelles sont dessinées. En overlay Wireframe, les 8 points de la boîte de l'objet se voient.
+- **Seuil du fil de fer** (`wireframe_threshold`) : toutes les arêtes réelles sont dessinées. En overlay Wireframe et en ombrage Fil de fer, les 8 points de la boîte de l'objet se voient (petits carrés). En ombrage Fil de fer avec rayons X, seules les arêtes de la surface la plus proche sont dessinées (Blender montre aussi celles de derrière).
 - **Rayons X** : seule la surface la plus proche est rendue, posée en transparence. Blender superpose toutes les surfaces.
 - **Material Preview et Rendered** (Eevee, Cycles) : l'objet est montré avec l'ombrage Solid Studio du moteur, pas avec ses matériaux. Le rendu final (F12) n'est pas concerné : il voit l'objet complet.
 - **Une seule source d'éclairage** : le studio de la vue. Pas d'ombres portées, pas les lampes de la scène.

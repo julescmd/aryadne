@@ -221,6 +221,12 @@ def _():
 
     res["ecarts"]["fil"], *_ = comparer("comparaison-fil.png", fil)
     space.overlay.show_wireframes = False
+
+    def fil_seul():
+        space.shading.type = "WIREFRAME"
+
+    res["ecarts"]["ombrage_fil"], *_ = comparer("comparaison-ombrage-fil.png", fil_seul)
+    space.shading.type = "SOLID"
     verifier("comparaisons", res["ecarts"]["studio"] < 3.0, **res["ecarts"])
 
 

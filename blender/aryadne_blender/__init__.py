@@ -647,7 +647,8 @@ def composer_vue(v, vp, space, scene=None, view_layer=None, lineaire=None):
                 etats[uid] = -1.0
     demi = largeur_contour() * 0.5
     echelle = v.taille[0] / max(1, v.tex.w)
-    aa = getattr(bpy.context.preferences.system, "viewport_aa", "8") != "OFF"
+    # Bord adouci par le masque des objets : pas en ombrage fil de fer (des lignes d'un pixel)
+    aa = getattr(bpy.context.preferences.system, "viewport_aa", "8") != "OFF" and space.shading.type != "WIREFRAME"
     grille = dessin.composer(v.tex, etats, img["vp"], vp, img["persp"], sel, act, alpha, 1 if contour else 0, lineaire, demi=demi, echelle=echelle, deltas=deltas, attenue=prefs().contour_cache, bords=aa)
     ov = space.overlay
     if ov.show_overlays and ov.show_object_origins:

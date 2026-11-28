@@ -110,7 +110,9 @@ def couleur_fil(obj, actif, mode_fil):
 def xray(shading):
     """Opacité en rayons X (None : opaque)."""
     if shading.type == "WIREFRAME":
-        return shading.xray_alpha_wireframe if shading.show_xray_wireframe else None
+        # En fil de fer, l'opacité des rayons X vaut pour les faces, pas pour les arêtes : les
+        # lignes restent pleines, seulement sans test de profondeur
+        return 1.0 if shading.show_xray_wireframe else None
     if shading.type == "SOLID" and shading.show_xray:
         return shading.xray_alpha
     return None
