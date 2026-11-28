@@ -1734,7 +1734,10 @@ fn depth_order(z: f32) -> u64 {
 /// 1/-z), sinon z est déjà la clé (plus grand = plus près). Un x NaN écarte le triangle.
 /// Plusieurs maillages peuvent écrire dans le même buffer, chacun avec son `first`.
 /// `cull` : 0 garde les deux faces, 1 ne garde que l'aire positive à l'écran, -1 que la négative.
-pub(crate) fn visibility_pass(screen: &[[f32; 3]], tris: &[[u32; 3]], w: usize, h: usize, persp: bool, first: u32, cull: i8, vis: &[std::sync::atomic::AtomicU64]) {
+/// `exact` : un triangle plus petit qu'un pixel n'écrit que s'il couvre le centre du pixel, comme
+/// une carte graphique (silhouette et profondeur identiques à celles de Blender) ; sinon il est posé
+/// au pixel de son centre, sans test (plus rapide, aucun trou sur un maillage très dense).
+pub(crate) fn visibility_pass(screen: &[[f32; 3]], tris: &[[u32; 3]], w: usize, h: usize, persp: bool, first: u32, cull: i8, vis: &[std::sync::atomic::AtomicU64], exact: bool) {
     use rayon::prelude::*;
     use std::sync::atomic::Ordering::Relaxed;
     let put = |x: i64, y: i64, z: f32, ti: usize| {
@@ -1762,6 +1765,22 @@ pub(crate) fn visibility_pass(screen: &[[f32; 3]], tris: &[[u32; 3]], w: usize, 
             // En perspective, ce qui varie linéairement à l'écran est 1/profondeur
             let (ia, ib, ic) = if persp { (1.0 / -a[2], 1.0 / -b[2], 1.0 / -c[2]) } else { (a[2], b[2], c[2]) };
             // Plus petit qu'un pixel : un point au centre du triangle, sans tests d'arêtes
+            if exact && hx - lx < 1.0 && hy - ly < 1.0 {
+                // Au plus un centre de pixel dans la boîte du triangle
+                let (cx, cy) = ((lx - 0.5).ceil(), (ly - 0.5).ceil());
+                let (pxf, py) = (cx + 0.5, cy + 0.5);
+                if pxf > hx || py > hy || cx < 0.0 || cy < 0.0 || cx >= wf || cy >= hf {
+                    continue;
+                }
+                let inv = 1.0 / area;
+                let w0 = ((b[0] - pxf) * (c[1] - py) - (c[0] - pxf) * (b[1] - py)) * inv;
+                let w1 = ((c[0] - pxf) * (a[1] - py) - (a[0] - pxf) * (c[1] - py)) * inv;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                    put(cx as i64, cy as i64, w0 * ia + w1 * ib + w2 * ic, ti);
+                }
+                continue;
+            }
             if hx - lx < 1.0 && hy - ly < 1.0 {
                 let (x, y) = (((a[0] + b[0] + c[0]) / 3.0).floor() as i64, ((a[1] + b[1] + c[1]) / 3.0).floor() as i64);
                 if x >= 0 && x < w as i64 && y >= 0 && y < h as i64 {
@@ -1801,7 +1820,7 @@ fn raster(m: &Prepared, cam: &Camera, w: usize, h: usize) -> Pixols {
     let screen: Vec<[f32; 3]> = m.pos.par_iter().map(|v| pr.screen(*v)).collect();
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     let vis: Vec<AtomicU64> = (0..w * h).into_par_iter().map(|_| AtomicU64::new(0)).collect();
-    visibility_pass(&screen, &m.tris, w, h, !cam.ortho, 0, 0, &vis);
+    visibility_pass(&screen, &m.tris, w, h, !cam.ortho, 0, 0, &vis, false);
     let persp = !cam.ortho;
     // Les poids de chaque pixel, recalculés depuis son triangle (pour un point, ramenés dans le triangle)
     let mut depth = vec![f32::MIN; w * h];

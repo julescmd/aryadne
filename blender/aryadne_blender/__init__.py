@@ -2,11 +2,13 @@
 #
 # Les objets restent de vrais objets Blender (outliner, modificateurs, annuler, sauvegarde). Seule
 # la façon de dessiner les objets marqués « Affichage lourd » change : leur maillage évalué est
-# envoyé une fois au moteur Aryadne (programme séparé, `aryadne --moteur`), Blender ne dessine plus
-# leurs faces, et la vue 3D reçoit du moteur une image et sa profondeur qu'elle compose avec la
-# sienne. Désactiver l'add-on rend tout comme avant.
+# envoyé au moteur Aryadne (programme séparé, `aryadne --moteur`), Blender ne dessine plus leurs
+# faces, et la vue 3D reçoit du moteur une image et sa profondeur qu'elle compose avec la sienne.
+# Désactiver l'add-on rend tout comme avant.
+#
+# Rien ne bloque Blender : chaque dessin de la vue envoie sa demande (vue, matrices des objets au
+# même instant) et montre la dernière image reçue, reprojetée si la caméra ou un objet a bougé.
 import atexit
-import math
 import os
 import shutil
 import sys
@@ -17,45 +19,63 @@ from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from mathutils import Matrix, Vector
 
-from . import maillage, reglages
+from . import journal, maillage, reglages
 from .moteur import ErreurMoteur, Moteur, matrice
 
 # ---------- état ----------
 
 
-class Region:
-    """Ce qu'on sait d'une vue 3D : la dernière image reçue, celle qu'on voudrait."""
+class Vue:
+    """Une vue 3D (une région) : la dernière image reçue, les demandes en route."""
 
-    def __init__(self):
-        self.image = None  # (rgba, prof, ids)
-        self.image_vp = None  # vue-projection de l'image
-        self.image_cle = None
-        self.image_n = 0
+    def __init__(self, ptr):
+        self.ptr = ptr
+        self.flux = str(ptr)
+        self.zone = 0  # pointeur de la zone, pour la redessiner
+        self.image = None  # dict : rgba, prof, ids, vp, persp, matrices, versions, cle, plein, n
         self.tex = None
         self.tex_n = -1
-        self.sig_vue = None
-        self.bouge = 0.0  # dernier mouvement de la caméra
-        self.voulu = None  # (clé, demande, vp, sync)
+        self.cle = None  # contenu de la dernière demande
+        self.plein_envoye = False
+        self.attendues = {}  # n -> ce qu'on a demandé
+        self.dessin = 0.0  # dernier dessin
         self.taille = (1, 1)
         self.persp = True
         self.view_matrix = None
+        self.demandes = set()  # objets visibles dans la dernière demande
+        self.journal_n = -1
+
+
+class Obj:
+    """Ce qu'on sait d'un objet lourd."""
+
+    def __init__(self, uid):
+        self.uid = uid
+        self.nom = ""
+        self.version = 0  # dernière géométrie envoyée
+        self.version_moteur = 0  # géométrie en place dans le moteur
+        self.en_vol = None  # numéro de l'envoi en cours
+        self.empreinte = None
+        self.sale = True
+        self.montre = False  # Blender ne le dessine plus : c'est l'image du moteur qui le montre
+        self.depuis = 0.0  # moment où le moteur l'a reçu
+        self.stats = {}
 
 
 class Etat:
     def __init__(self):
         self.moteur = None
         self.erreur = ""
-        self.objets = {}  # uid -> dict(nom, matrice, visible, couleurs, sig)
-        self.version = 0
-        self.regions = {}
-        self.en_vol = None  # (n, clé de région, clé demandée, vp)
-        self.sale = set()  # uids dont la géométrie est à renvoyer
-        self.ignorer = {}  # uid -> instant jusqu'auquel on ignore ses mises à jour (nos propres changements)
-        self.dernier_op = 0
+        self.objets = {}  # uid -> Obj
+        self.vues = {}  # pointeur de région -> Vue
         self.handle = None
         self.stats = {}
-        self.sync = {}  # uid -> ce qui a été envoyé (couleurs, fil, visible)
+        self.dernier_op = 0
+        self.ignorer = {}  # uid -> instant jusqu'auquel on ignore ses mises à jour (nos propres changements)
+        self.redemarrages = []
+        self.reprise = False  # après un redémarrage : on attend que tout soit renvoyé
         self.echecs_dessin = 0
+        self.prochaine_version = 1
 
     def actif(self):
         return self.moteur is not None and self.moteur.vivant()
@@ -74,25 +94,58 @@ def exe_par_defaut():
 
 
 def chemin_exe():
-    p = os.environ.get("ARYADNE_MOTEUR") or bpy.path.abspath(prefs().chemin) or exe_par_defaut()
-    return p
+    return os.environ.get("ARYADNE_MOTEUR") or bpy.path.abspath(prefs().chemin) or exe_par_defaut()
+
+
+def est_lourd(o):
+    return o is not None and o.type == "MESH" and o.aryadne_lourd
 
 
 def lourds(scene=None):
     scene = scene or bpy.context.scene
-    return [o for o in scene.objects if o.type == "MESH" and o.aryadne_lourd]
+    return [o for o in scene.objects if est_lourd(o)]
 
 
-def par_uid():
-    return {o.aryadne_uid: o for o in lourds()}
+def lourds_partout():
+    return [o for o in bpy.data.objects if est_lourd(o)]
 
 
-def redessiner():
+def scenes_affichees():
     wm = bpy.context.window_manager
-    for win in wm.windows:
+    out = []
+    for win in getattr(wm, "windows", []):
+        if win.scene not in out:
+            out.append(win.scene)
+    if not out and bpy.context.scene is not None:
+        out.append(bpy.context.scene)
+    return out
+
+
+def par_uid(scene=None):
+    return {o.aryadne_uid: o for o in lourds(scene)}
+
+
+def redessiner(zone=None):
+    """Redessine les vues 3D (ou seulement la zone donnée par son pointeur)."""
+    wm = bpy.context.window_manager
+    for win in getattr(wm, "windows", []):
         for area in win.screen.areas:
-            if area.type == "VIEW_3D":
+            if area.type == "VIEW_3D" and (zone is None or area.as_pointer() == zone):
                 area.tag_redraw()
+
+
+def signaler(texte, niveau="WARNING"):
+    """Un message clair : dans le panneau, la console et la barre d'état de Blender."""
+    G.erreur = texte
+    print("Aryadne :", texte, flush=True)
+    wm = bpy.context.window_manager
+    wins = list(getattr(wm, "windows", []))
+    if wins:
+        try:
+            with bpy.context.temp_override(window=wins[0]):
+                bpy.ops.aryadne.signaler(texte=texte[:500], niveau=niveau)
+        except Exception:
+            pass
 
 
 # ---------- moteur ----------
@@ -103,40 +156,49 @@ def demarrer():
         return True
     G.erreur = ""
     try:
-        G.moteur = Moteur(chemin_exe())
-        G.moteur.demarrer()
+        m = Moteur(chemin_exe())
+        m.demarrer()
     except (ErreurMoteur, OSError) as e:
         G.erreur = str(e)
         G.moteur = None
         return False
-    G.objets.clear()
-    G.sync.clear()
-    G.regions.clear()
-    G.en_vol = None
-    for o in lourds():
-        G.sale.add(assurer_uid(o))
+    G.moteur = m
+    oublier_moteur()
+    journal.log("moteur", etat="démarré", version=m.version)
     if not bpy.app.timers.is_registered(tic):
         bpy.app.timers.register(tic, first_interval=0.01, persistent=True)
     return True
+
+
+def oublier_moteur():
+    """Le moteur ne sait plus rien : tout est à renvoyer (les images reçues restent affichées)."""
+    for ob in G.objets.values():
+        ob.version_moteur = 0
+        ob.en_vol = None
+        ob.sale = True
+    for v in G.vues.values():
+        v.attendues.clear()
+        v.cle = None
 
 
 def arreter():
     if G.moteur is not None:
         G.moteur.arreter()
     G.moteur = None
-    G.en_vol = None
-    G.regions.clear()
+    G.vues.clear()
     G.objets.clear()
+    G.reprise = False
     # Sans moteur, Blender redessine lui-même les objets lourds
     for o in lourds_partout():
         montrer_blender(o)
 
 
-def lourds_partout():
-    return [o for o in bpy.data.objects if o.type == "MESH" and o.aryadne_lourd]
+def _fermer():
+    if G.moteur is not None:
+        G.moteur.arreter()
 
 
-atexit.register(lambda: G.moteur and G.moteur.arreter())
+atexit.register(_fermer)
 
 # ---------- objets ----------
 
@@ -144,6 +206,10 @@ atexit.register(lambda: G.moteur and G.moteur.arreter())
 def assurer_uid(o):
     """Numéro stable de l'objet (aussi écrit dans le tampon d'identifiants). Un objet dupliqué
     hérite du numéro de l'original : il en reçoit un nouveau."""
+    if o.aryadne_uid:
+        ob = G.objets.get(o.aryadne_uid)
+        if ob is not None and ob.nom == o.name:
+            return o.aryadne_uid
     pris = {}
     for x in bpy.data.objects:
         if x.aryadne_uid:
@@ -162,7 +228,8 @@ def masquer_blender(o):
         o.display_type = "BOUNDS"
     else:
         m = maillage.ajouter_cache(o)
-        m.show_viewport = o.mode == "OBJECT"
+        if not m.show_viewport:
+            m.show_viewport = True
 
 
 def montrer_blender(o):
@@ -173,16 +240,29 @@ def montrer_blender(o):
         del o["aryadne_affichage"]
 
 
-def envoyer(o, depsgraph=None):
+def cache_en_place(o):
+    if prefs().methode == "BOITE":
+        return o.display_type == "BOUNDS"
+    m = maillage.modificateur(o)
+    return m is not None and m.show_viewport
+
+
+def envoyer(o, ob, depsgraph=None, attendre=False):
+    """Envoie la géométrie au moteur, sans attendre qu'il l'ait lue."""
     depsgraph = depsgraph or bpy.context.evaluated_depsgraph_get()
-    uid = assurer_uid(o)
-    t0 = time.perf_counter()
-    r = maillage.envoyer(G.moteur, str(uid), o, depsgraph, num=uid, matrice=matrice(o.matrix_world))
-    G.objets[uid] = {"nom": o.name, "matrice": matrice(o.matrix_world), "sig": maillage.signature(o)}
-    G.sync.pop(uid, None)
-    G.version += 1
-    G.stats = {"triangles": r.get("triangles", 0), "envoi_ms": round((time.perf_counter() - t0) * 1000.0, 1), "blender_ms": r.get("blender_ms"), "moteur_ms": r.get("ms")}
-    return r
+    ob.version = G.prochaine_version
+    G.prochaine_version += 1
+    t0 = journal.maintenant()
+    r, mesures, emp = maillage.envoyer(G.moteur, str(ob.uid), o, depsgraph, attendre=attendre, num=ob.uid, matrice=matrice(o.matrix_world), version=ob.version)
+    ob.empreinte = emp
+    ob.stats = mesures
+    ob.envoi_t0 = t0
+    G.stats.update({"triangles": mesures.get("triangles", 0), "envoi_ms": mesures.get("blender_ms")})
+    journal.log("envoi", objet=o.name, version=ob.version, **mesures)
+    if attendre:
+        objet_recu(dict(r, n=None), ob)
+    else:
+        ob.en_vol = r
 
 
 def maj_lourd(self, context):
@@ -192,184 +272,289 @@ def maj_lourd(self, context):
         if not G.actif() and prefs().demarrage_auto:
             demarrer()
         if G.actif():
-            masquer_blender(o)
-            G.sale.add(o.aryadne_uid)
+            ob = G.objets.setdefault(o.aryadne_uid, Obj(o.aryadne_uid))
+            ob.nom = o.name
+            ob.sale = True
     else:
         montrer_blender(o)
-        if G.actif() and o.aryadne_uid in G.objets:
-            G.moteur.envoyer({"cmd": "retirer", "id": str(o.aryadne_uid)})
-            G.objets.pop(o.aryadne_uid, None)
-            G.version += 1
+        uid = o.aryadne_uid
+        if G.actif() and uid in G.objets:
+            G.moteur.envoyer({"cmd": "retirer", "id": str(uid)})
+        G.objets.pop(uid, None)
     redessiner()
+
+
+def maj_journal(self, context):
+    journal.actif[0] = bool(self.journal)
 
 
 # ---------- boucle (timer) ----------
 
 
 def tic():
-    if not G.actif():
-        if G.moteur is not None:
-            # Le moteur s'est arrêté tout seul : Blender reprend le dessin
-            G.erreur = "Le moteur s'est arrêté. " + " ".join(G.moteur.journal[-3:])
-            arreter()
-            redessiner()
+    if G.moteur is None:
         return None
+    if not G.moteur.vivant():
+        return panne()
     try:
         recevoir()
         synchroniser()
         selection_auto()
-        pomper()
+        nettoyer()
     except Exception as e:  # le timer ne doit jamais mourir
         G.erreur = "%s: %s" % (type(e).__name__, e)
+        journal.log("erreur", texte=G.erreur)
+    return 0.01
+
+
+def panne():
+    """Le moteur s'est arrêté tout seul : on le relance (la dernière image reste affichée), au plus
+    trois fois par minute ; ensuite Blender reprend le dessin."""
+    m = G.moteur
+    code = m.code if m is not None else None
+    # Les dernières lignes d'erreur du moteur, sans son message de démarrage
+    fin = " ".join(l for l in (m.journal[-3:] if m else []) if l and "moteur prêt" not in l)
     now = time.time()
-    # Une vue qui vient de s'arrêter de bouger attend son image pleine
-    for re in G.regions.values():
-        if re.voulu and re.bouge and now - re.bouge > prefs().delai_plein:
-            redessiner()
-            break
-    return 1.0 / 60.0
+    G.redemarrages = [t for t in G.redemarrages if now - t < 60.0]
+    journal.log("moteur", etat="arrêté", code=code)
+    if len(G.redemarrages) < 3:
+        G.redemarrages.append(now)
+        try:
+            n = Moteur(m.exe if m else chemin_exe())
+            n.demarrer()
+        except (ErreurMoteur, OSError) as e:
+            n = None
+            fin = str(e)
+        if n is not None:
+            G.moteur = n
+            oublier_moteur()
+            G.reprise = True
+            signaler("Le moteur Aryadne s'est arrêté (code %s) : il a redémarré. %s" % (code, fin))
+            return 0.01
+    G.moteur = None
+    arreter()
+    signaler("Le moteur Aryadne s'arrête sans cesse (code %s) : Blender dessine de nouveau les objets lourds. %s" % (code, fin), "ERROR")
+    redessiner()
+    return None
 
 
 def recevoir():
     for r in G.moteur.reponses():
-        if G.en_vol is None or r.get("n") != G.en_vol[0]:
+        cmd = r.get("cmd")
+        if cmd == "image":
+            image_recue(r)
+        elif cmd == "objet":
+            for ob in G.objets.values():
+                if ob.en_vol is not None and ob.en_vol == r.get("n"):
+                    objet_recu(r, ob)
+                    break
+        elif cmd != "_fin" and not r.get("ok"):
+            G.erreur = r.get("erreur", "")
+
+
+def objet_recu(r, ob):
+    ob.en_vol = None
+    if r.get("ok"):
+        ob.version_moteur = int(r.get("version", ob.version))
+        ob.depuis = time.time()
+        G.stats["moteur_ms"] = r.get("ms")
+        journal.log("objet", objet=ob.nom, version=ob.version_moteur, moteur=float(r.get("ms") or 0.0), lecture=float(r.get("lecture_ms") or 0.0))
+        redessiner()
+    elif not r.get("remplace"):
+        G.erreur = "Envoi de %s : %s" % (ob.nom, r.get("erreur", ""))
+
+
+def image_recue(r):
+    n = r.get("n")
+    for v in G.vues.values():
+        meta = v.attendues.pop(n, None)
+        if meta is None:
             continue
-        _, cle_region, cle, vp, taille = G.en_vol
-        G.en_vol = None
+        # Les réponses arrivent dans l'ordre : les demandes plus anciennes sont dépassées
+        for k in [k for k in v.attendues if k < n]:
+            v.attendues.pop(k)
+        if r.get("annule"):
+            journal.log("annulée", n=n, vue=v.flux)
+            return
         if not r.get("ok"):
             G.erreur = r.get("erreur", "")
-            continue
-        img = G.moteur.lire_image(r)
-        re = G.regions.get(cle_region)
-        if img is None or re is None:
-            continue
-        re.image = img
-        re.image_vp = vp
-        re.image_cle = cle
-        re.image_n += 1
+            return
+        img = r.get("_image")
+        if img is None:
+            journal.log("perdue", n=n, vue=v.flux)
+            return
+        meta["t_pris"] = journal.maintenant()
+        v.image = dict(meta, rgba=img[0], prof=img[1], ids=img[2], versions={int(k): int(x) for k, x in r.get("versions", {}).items()}, n=n, reponse=r)
         G.stats["image_ms"] = r.get("rendu_ms")
-        G.stats["trace_ms"] = r.get("trace_ms")
         G.stats["image"] = "%d × %d" % (r["largeur"], r["hauteur"])
-        redessiner()
+        redessiner(v.zone or None)
+        return
 
 
 def synchroniser():
-    """Objets ajoutés, retirés, déplacés, en mode édition, ou dont la géométrie a changé."""
-    scene = bpy.context.scene
-    dg = bpy.context.evaluated_depsgraph_get()
+    """Objets ajoutés, retirés, en mode édition, ou dont la géométrie a changé."""
+    dg = None
     vus = set()
-    for o in lourds(scene):
-        uid = assurer_uid(o)
-        vus.add(uid)
-        objet_mode = o.mode == "OBJECT"
-        m = maillage.modificateur(o)
-        if prefs().methode != "BOITE":
-            if m is None:
+    for scene in scenes_affichees():
+        for o in lourds(scene):
+            uid = assurer_uid(o)
+            if uid in vus:
+                continue
+            vus.add(uid)
+            ob = G.objets.get(uid)
+            if ob is None:
+                ob = G.objets[uid] = Obj(uid)
+            ob.nom = o.name
+            mode = o.mode
+            if mode not in ("OBJECT", "EDIT"):
+                # Sculpture, peinture : Blender dessine lui-même (le modificateur s'y appliquerait)
+                if ob.montre or cache_en_place(o):
+                    montrer_blender(o)
+                    ob.montre = False
+                continue
+            if mode == "EDIT":
+                # Le modificateur ne s'applique pas en mode édition : rien à faire, Blender dessine
+                # le maillage d'édition et la composition cache l'objet
+                continue
+            if ob.sale and ob.en_vol is None:
+                ob.sale = False
+                emp = maillage.empreinte(o)
+                if emp is None or emp != ob.empreinte or ob.version_moteur == 0:
+                    if ob.version_moteur > 0 and emp is not None:
+                        journal.log("changé", objet=o.name)
+                    dg = dg or bpy.context.evaluated_depsgraph_get()
+                    envoyer(o, ob, dg)
+            if ob.montre and not cache_en_place(o):
+                # Annuler peut avoir rendu l'objet sans son modificateur
                 masquer_blender(o)
-                m = maillage.modificateur(o)
-            # Hors du mode Objet (édition, sculpture, peinture) : Blender dessine lui-même
-            if m.show_viewport != objet_mode:
-                G.ignorer[uid] = time.time() + 0.5
-                m.show_viewport = objet_mode
-                if objet_mode:
-                    G.sale.add(uid)
-        if uid not in G.objets:
-            G.sale.add(uid)
-        if uid in G.sale and objet_mode:
-            G.sale.discard(uid)
-            info = G.objets.get(uid)
-            if info is None or info.get("sig") is None or info["sig"] != maillage.signature(o):
-                envoyer(o, dg)
-        info = G.objets.get(uid)
-        if info is None:
-            continue
-        mw = matrice(o.matrix_world)
-        if mw != info["matrice"]:
-            info["matrice"] = mw
-            G.moteur.envoyer({"cmd": "modifier", "id": str(uid), "matrice": mw})
-            G.version += 1
+            if not ob.montre and ob.version_moteur > 0 and ob.version_moteur == ob.version and pret_partout(ob):
+                # L'image du moteur le montre partout : Blender peut cesser de le dessiner
+                masquer_blender(o)
+                ob.montre = True
+                journal.log("montré", objet=o.name)
+                redessiner()
     for uid in list(G.objets):
-        if uid not in vus:
+        if uid in vus:
+            continue
+        # Objet supprimé ou décoché (un objet d'une scène qui n'est plus affichée reste au moteur)
+        if not any(x.aryadne_uid == uid and est_lourd(x) for x in bpy.data.objects):
             G.moteur.envoyer({"cmd": "retirer", "id": str(uid)})
             G.objets.pop(uid, None)
-            G.version += 1
+    if G.reprise and all(ob.version_moteur > 0 for ob in G.objets.values() if ob.montre):
+        G.reprise = False
+        redessiner()
 
 
-def sync_vue(space, shading):
-    """Couleurs, fil de fer et visibilité de chaque objet pour une vue (envoyés s'ils ont changé).
-    Rend une signature qui change quand l'image doit être refaite."""
-    actif = bpy.context.view_layer.objects.active
-    fil_ov, _ = reglages.fil_overlay(space)
-    fil = fil_ov or shading.type == "WIREFRAME"
-    sig = []
-    for uid, o in par_uid().items():
-        if uid not in G.objets:
-            continue
-        vis = o.visible_get(viewport=space) and o.mode == "OBJECT"
-        etat = {"visible": vis, "couleurs": reglages.couleurs(o, shading)}
-        if fil:
-            etat["fil_couleur"] = reglages.couleur_fil(o, actif, shading.type == "WIREFRAME")
-        if G.sync.get(uid) != etat:
-            G.sync[uid] = etat
-            G.moteur.envoyer(dict(etat, cmd="modifier", id=str(uid)))
-        sig.append((uid, repr(etat)))
-    return tuple(sig)
+def pret_partout(ob):
+    """Chaque vue récente qui montre l'objet a reçu une image avec sa géométrie."""
+    now = time.time()
+    recentes = [v for v in G.vues.values() if now - v.dessin < 2.0 and ob.uid in v.demandes]
+    if not recentes:
+        # Aucune vue ne l'a encore demandé : on attend un peu qu'une vue se dessine
+        return now - ob.depuis > 3.0
+    return all(v.image is not None and v.image["versions"].get(ob.uid) == ob.version for v in recentes)
 
 
-def pomper():
-    """Envoie la demande d'image en attente (une seule à la fois)."""
-    if G.en_vol is not None:
-        return
-    for cle_region, re in G.regions.items():
-        if re.voulu is None or re.voulu[0] == re.image_cle:
-            continue
-        cle, demande, vp, taille = re.voulu
-        n, _ = G.moteur.envoyer(demande)
-        G.en_vol = (n, cle_region, cle, vp, taille)
-        return
+def nettoyer():
+    """Oublie les vues fermées (plus dessinées depuis longtemps) et leurs textures."""
+    now = time.time()
+    for k in [k for k, v in G.vues.items() if now - v.dessin > 30.0]:
+        G.vues.pop(k)
 
 
 # ---------- dessin ----------
 
 
-def etats_selection():
-    actif = bpy.context.view_layer.objects.active
-    out = [0.0] * (max(G.objets, default=0) + 1)
-    for uid, o in par_uid().items():
-        if uid < len(out) and o.select_get():
-            out[uid] = 2.0 if o == actif else 1.0
-    return out
+def etat_vue(scene, view_layer, space):
+    """Pour une vue : l'état de chaque objet envoyé avec la demande (matrice, visibilité, couleurs),
+    pris au même instant que la vue, et l'état pour la composition (-1 masqué, 0, 1 choisi, 2 actif)."""
+    actif = view_layer.objects.active
+    shading = space.shading
+    fil_ov, _ = reglages.fil_overlay(space)
+    fil = fil_ov or shading.type == "WIREFRAME"
+    moteur = {}
+    compo = {}
+    for o in lourds(scene):
+        uid = o.aryadne_uid
+        ob = G.objets.get(uid)
+        if ob is None or ob.version_moteur == 0:
+            continue
+        try:
+            vis = o.visible_get(view_layer=view_layer, viewport=space)
+        except TypeError:
+            vis = o.visible_get(viewport=space)
+        # Hors du mode Objet, l'image du moteur le garde (caché à la composition) : au retour
+        # en mode Objet, il est là tout de suite, sans attendre une nouvelle image
+        e = {"matrice": matrice(o.matrix_world), "visible": vis, "couleurs": reglages.couleurs(o, shading)}
+        if fil:
+            e["fil_couleur"] = reglages.couleur_fil(o, actif, shading.type == "WIREFRAME")
+        moteur[str(uid)] = e
+        if not (vis and ob.montre and o.mode == "OBJECT"):
+            compo[uid] = -1.0
+        elif o.select_get(view_layer=view_layer):
+            compo[uid] = 2.0 if o == actif else 1.0
+        else:
+            compo[uid] = 0.0
+    return moteur, compo
 
 
-def preparer_vue(region, rv3d, space, now=None):
-    """Clé de la vue et demande d'image ; mémorise la vue voulue."""
-    now = now or time.time()
-    re = G.regions.setdefault(region.as_pointer(), Region())
+def preparer_vue(region, rv3d, space, scene=None, view_layer=None, zone=None, now=None):
+    """Mémorise la vue et envoie sa demande d'image si elle a changé : d'abord réduite (rapide),
+    puis pleine quand la réduite est arrivée sans que rien ne bouge."""
+    scene = scene or bpy.context.scene
+    view_layer = view_layer or bpy.context.view_layer
+    v = G.vues.get(region.as_pointer())
+    if v is None:
+        v = G.vues[region.as_pointer()] = Vue(region.as_pointer())
+    v.dessin = now or time.time()
+    if zone is not None:
+        v.zone = zone
     vm, wm = rv3d.view_matrix.copy(), rv3d.window_matrix.copy()
     w, h = region.width, region.height
-    sig_vue = (tuple(map(tuple, vm)), tuple(map(tuple, wm)), w, h)
-    if sig_vue != re.sig_vue:
-        if re.sig_vue is not None:
-            re.bouge = now
-        re.sig_vue = sig_vue
-    bouge = re.bouge and now - re.bouge < prefs().delai_plein
-    k = prefs().reduction if bouge else 1.0
-    iw, ih = max(1, int(w * k)), max(1, int(h * k))
+    v.taille = (w, h)
+    v.persp = bool(rv3d.is_perspective)
+    v.view_matrix = vm
+    etat_m, compo = etat_vue(scene, view_layer, space)
+    v.compo = compo
+    v.scene = scene.name
+    if G.reprise or not etat_m:
+        return v
     shading = space.shading
-    sig_obj = sync_vue(space, shading)
     ecl = reglages.eclairage(shading, vm)
     fil, op = reglages.fil_overlay(space)
     ecl["fil"] = fil and shading.type != "WIREFRAME"
     ecl["fil_opacite"] = op
-    cle = (sig_vue, iw, ih, G.version, sig_obj, repr(ecl))
-    demande = {"cmd": "image", "vue": matrice(vm), "projection": matrice(wm), "largeur": iw, "hauteur": ih, "perspective": bool(rv3d.is_perspective), "eclairage": ecl}
-    re.voulu = (cle, demande, wm @ vm, (iw, ih))
-    re.taille = (w, h)
-    re.persp = bool(rv3d.is_perspective)
-    re.view_matrix = vm
-    if not bouge and re.image_cle == cle:
-        re.bouge = 0.0
-    return re
+    versions = tuple(sorted((uid, G.objets[uid].version_moteur) for uid in map(int, etat_m)))
+    cle = (tuple(map(tuple, vm)), tuple(map(tuple, wm)), w, h, repr(sorted(etat_m.items())), repr(ecl), versions)
+    k = prefs().reduction if w * h > 160000 else 1.0
+    plein = None
+    if cle != v.cle:
+        v.cle = cle
+        v.plein_envoye = k >= 1.0
+        plein = k >= 1.0
+    elif not v.plein_envoye and v.image is not None and v.image["cle"] == cle:
+        v.plein_envoye = True
+        plein = True
+    if plein is None:
+        return v
+    kk = 1.0 if plein else k
+    iw, ih = max(1, int(round(w * kk))), max(1, int(round(h * kk)))
+    demande = {"cmd": "image", "flux": v.flux, "vue": matrice(vm), "projection": matrice(wm), "largeur": iw, "hauteur": ih, "perspective": v.persp, "eclairage": ecl, "objets": etat_m}
+    # L'image pleine d'une vue arrêtée peut être abandonnée si la vue repart ; pas celles du mouvement
+    if plein and k < 1.0:
+        demande["annulable"] = True
+    n, _ = G.moteur.envoyer(demande)
+    v.attendues[n] = {
+        "cle": cle,
+        "vp": wm @ vm,
+        "persp": v.persp,
+        "matrices": {int(u): Matrix([e["matrice"][i * 4:i * 4 + 4] for i in range(4)]) for u, e in etat_m.items()},
+        "plein": plein,
+        "flux": v.flux,
+        "t_demande": journal.maintenant(),
+    }
+    v.demandes = {int(u) for u, e in etat_m.items() if e["visible"]}
+    return v
 
 
 def dessiner():
@@ -380,26 +565,40 @@ def dessiner():
     if region is None or rv3d is None or space is None:
         return
     try:
-        re = preparer_vue(region, rv3d, space)
-        pomper()
-        composer_region(re, rv3d.perspective_matrix.copy(), space)
+        zone = ctx.area.as_pointer() if ctx.area is not None else None
+        v = preparer_vue(region, rv3d, space, ctx.scene, ctx.view_layer, zone)
+        composer_vue(v, rv3d.perspective_matrix.copy(), space, ctx.scene, ctx.view_layer)
         G.echecs_dessin = 0
     except Exception as e:
         G.echecs_dessin += 1
         G.erreur = "Dessin : %s: %s" % (type(e).__name__, e)
+        journal.log("erreur", texte=G.erreur)
         if G.echecs_dessin > 30:
             # Le dessin échoue sans cesse : on rend la main à Blender plutôt que de laisser un trou
             arreter()
 
 
-def composer_region(re, vp, space, lineaire=None):
+def largeur_contour():
+    """Épaisseur du contour de sélection en pixels d'écran, comme Blender : 2 pixels (3 à partir
+    d'une épaisseur de contour de 3 dans le thème), multipliés par la taille de l'interface."""
+    t = reglages.theme_vue()
+    ow = int(getattr(t, "outline_width", 1))
+    ps = float(getattr(bpy.context.preferences.system, "pixel_size", 1.0) or 1.0)
+    return (2.0 if ow <= 2 else 3.0) * ps
+
+
+def composer_vue(v, vp, space, scene=None, view_layer=None, lineaire=None):
     from . import dessin
 
-    if re.image is None:
+    img = v.image
+    if img is None:
         return False
-    if re.tex is None or re.tex_n != re.image_n:
-        re.tex = dessin.Textures(*re.image)
-        re.tex_n = re.image_n
+    scene = scene or bpy.context.scene
+    view_layer = view_layer or bpy.context.view_layer
+    if v.tex is None or v.tex_n != img["n"]:
+        v.tex = dessin.Textures(img["rgba"], img["prof"], img["ids"])
+        v.tex_n = img["n"]
+        img["t_tex"] = journal.maintenant()
     t = reglages.theme_vue()
     sel = tuple(t.object_selected) + (1.0,)
     act = tuple(t.object_active) + (1.0,)
@@ -407,46 +606,79 @@ def composer_region(re, vp, space, lineaire=None):
     alpha = reglages.xray(space.shading)
     if lineaire is None:
         lineaire = prefs().srgb_viewport
-    grille = dessin.composer(re.tex, etats_selection(), re.image_vp, vp, re.persp, sel, act, alpha, 1 if contour else 0, lineaire)
-    if space.overlay.show_overlays and space.overlay.show_object_origins:
+    compo = getattr(v, "compo", {})
+    objs = par_uid(scene)
+    n = max([0] + list(compo) + list(img["matrices"])) + 1
+    etats = [-1.0] * n
+    deltas = [None] * n
+    for uid, e in compo.items():
+        etats[uid] = e
+    for uid, m_img in img["matrices"].items():
+        o = objs.get(uid)
+        if o is None:
+            etats[uid] = -1.0
+            continue
+        mw = o.matrix_world
+        if any(abs(mw[i][j] - m_img[i][j]) > 1e-7 for i in range(4) for j in range(4)):
+            try:
+                deltas[uid] = mw @ m_img.inverted()
+            except ValueError:
+                etats[uid] = -1.0
+    demi = largeur_contour() * 0.5
+    echelle = v.taille[0] / max(1, v.tex.w)
+    aa = getattr(bpy.context.preferences.system, "viewport_aa", "8") != "OFF"
+    grille = dessin.composer(v.tex, etats, img["vp"], vp, img["persp"], sel, act, alpha, 1 if contour else 0, lineaire, demi=demi, echelle=echelle, deltas=deltas, attenue=prefs().contour_cache, bords=aa)
+    ov = space.overlay
+    if ov.show_overlays and ov.show_object_origins:
         pts, cols = [], []
-        actif = bpy.context.view_layer.objects.active
-        for o in par_uid().values():
-            if o.select_get() and o.mode == "OBJECT":
+        actif = view_layer.objects.active
+        tout = getattr(ov, "show_object_origins_all", False)
+        for o in objs.values():
+            if compo.get(o.aryadne_uid, -1.0) < 0.0:
+                continue
+            choisi = o.select_get(view_layer=view_layer)
+            if choisi or tout:
                 pts.append(tuple(o.matrix_world.translation))
-                cols.append(act if o == actif else sel)
-        dessin.origines(pts, cols, max(3.0, getattr(bpy.context.preferences.view, "object_origin_size", 6) - 2.0))
+                cols.append(act if o == actif else (sel if choisi else (0.9, 0.9, 0.9, 1.0)))
+        taille = float(getattr(bpy.context.preferences.view, "object_origin_size", 6))
+        ps = float(getattr(bpy.context.preferences.system, "pixel_size", 1.0) or 1.0)
+        dessin.origines(pts, cols, vp, v.taille, taille * ps * 0.5, lineaire)
+    if v.journal_n != img["n"]:
+        v.journal_n = img["n"]
+        journal.image(img, img["reponse"], img.get("t_tex", img["t_pris"]), journal.maintenant())
     return grille
 
 
 # ---------- sélection ----------
 
 
-def objet_sous(px, py, re=None):
+def objet_sous(px, py, v=None):
     """Objet lourd visible au pixel (px, py) d'une vue (coordonnées de région, origine en bas à
     gauche), ou None. Si un objet de Blender est devant, rend None : la sélection de Blender vaut."""
-    regions = [re] if re is not None else list(G.regions.values())
-    for re in regions:
-        if re.image is None:
+    vues = [v] if v is not None else list(G.vues.values())
+    objs = par_uid()
+    for v in vues:
+        img = v.image
+        if img is None:
             continue
-        _, prof, ids = re.image
+        prof, ids = img["prof"], img["ids"]
         ih, iw = prof.shape
-        w, h = re.taille
+        w, h = v.taille
         ix, iy = int(px * iw / max(w, 1)), int(py * ih / max(h, 1))
         if not (0 <= ix < iw and 0 <= iy < ih):
             continue
         uid = int(ids[iy, ix])
-        if uid == 0:
+        if uid == 0 or getattr(v, "compo", {}).get(uid, -1.0) < 0.0:
             continue
-        o = par_uid().get(uid)
+        o = objs.get(uid)
         if o is None:
             continue
         # Point touché, dans le monde
         ndc = Vector(((ix + 0.5) / iw * 2 - 1, (iy + 0.5) / ih * 2 - 1, float(prof[iy, ix]) * 2 - 1, 1.0))
-        p = re.image_vp.inverted() @ ndc
+        p = img["vp"].inverted() @ ndc
         p = p.xyz / p.w
-        inv = re.view_matrix.inverted()
-        if re.persp:
+        inv = v.view_matrix.inverted()
+        if v.persp:
             orig = inv.translation
         else:
             d = (inv.to_3x3() @ Vector((0, 0, -1))).normalized()
@@ -511,14 +743,15 @@ def selection_auto():
 
 def selection_cadre(x0, x1, y0, y1, mode):
     touches = set()
-    for re in G.regions.values():
-        if re.image is None:
+    for v in G.vues.values():
+        img = v.image
+        if img is None:
             continue
-        _, prof, ids = re.image
-        ih, iw = prof.shape
-        w, h = re.taille
+        ids = img["ids"]
+        ih, iw = ids.shape
+        w, h = v.taille
         a = ids[max(0, int(y0 * ih / h)):min(ih, int(y1 * ih / h) + 1), max(0, int(x0 * iw / w)):min(iw, int(x1 * iw / w) + 1)]
-        touches.update(int(u) for u in set(a.ravel().tolist()) if u)
+        touches.update(int(u) for u in set(a.ravel().tolist()) if u and getattr(v, "compo", {}).get(int(u), -1.0) >= 0.0)
     if not touches:
         return
     objs = par_uid()
@@ -546,15 +779,18 @@ def apres_depsgraph(scene, depsgraph):
     now = time.time()
     for u in depsgraph.updates:
         idb = u.id
-        if isinstance(idb, bpy.types.Object) and idb.type == "MESH" and idb.original.aryadne_lourd and u.is_updated_geometry:
-            uid = idb.original.aryadne_uid
-            if G.ignorer.get(uid, 0) > now:
+        if isinstance(idb, bpy.types.Object) and idb.type == "MESH" and u.is_updated_geometry:
+            orig = idb.original
+            if not orig.aryadne_lourd:
                 continue
-            G.sale.add(uid)
+            ob = G.objets.get(orig.aryadne_uid)
+            if ob is not None and G.ignorer.get(ob.uid, 0) <= now:
+                ob.sale = True
         elif isinstance(idb, bpy.types.Mesh):
-            for o in lourds(scene):
-                if o.data == idb.original:
-                    G.sale.add(o.aryadne_uid)
+            for ob in G.objets.values():
+                o = bpy.data.objects.get(ob.nom)
+                if o is not None and o.data == idb.original:
+                    ob.sale = True
 
 
 @persistent
@@ -568,37 +804,50 @@ def avant_sauvegarde(*_):
 def apres_sauvegarde(*_):
     if G.actif():
         for o in lourds_partout():
-            masquer_blender(o)
+            ob = G.objets.get(o.aryadne_uid)
+            if ob is not None and ob.montre:
+                masquer_blender(o)
+
+
+@persistent
+def avant_chargement(*_):
+    G.vues.clear()
 
 
 @persistent
 def apres_chargement(*_):
     G.objets.clear()
-    G.sync.clear()
-    G.regions.clear()
-    G.en_vol = None
+    G.vues.clear()
     if G.actif():
         G.moteur.envoyer({"cmd": "vider"})
-        for o in lourds_partout():
-            masquer_blender(o)
-            G.sale.add(assurer_uid(o))
     elif lourds_partout() and prefs().demarrage_auto and chemin_exe():
         demarrer()
-        for o in lourds_partout():
-            masquer_blender(o)
 
 
 @persistent
 def apres_annuler(*_):
     # Annuler peut rendre ou retirer le modificateur et changer la géométrie : on revérifie tout
+    # (l'empreinte évite de renvoyer une géométrie identique)
     if G.actif():
-        for o in lourds_partout():
-            G.sale.add(assurer_uid(o))
+        for ob in G.objets.values():
+            ob.sale = True
         for o in bpy.data.objects:
             if not o.aryadne_lourd and maillage.modificateur(o) is not None:
                 montrer_blender(o)
-        G.sync.clear()
-        G.version += 1
+        for v in G.vues.values():
+            v.cle = None
+
+
+def reprendre():
+    """Après l'activation de l'extension (ou son retour) : le moteur repart si des objets lourds
+    attendent dans le fichier ouvert."""
+    try:
+        if not G.actif() and lourds_partout() and prefs().demarrage_auto and chemin_exe():
+            demarrer()
+            redessiner()
+    except Exception as e:
+        G.erreur = str(e)
+    return None
 
 
 # ---------- interface ----------
@@ -609,9 +858,9 @@ class AryadnePreferences(bpy.types.AddonPreferences):
 
     chemin: StringProperty(name="Exécutable Aryadne", subtype="FILE_PATH", description="Le programme aryadne (aryadne.exe sous Windows)")
     demarrage_auto: BoolProperty(name="Démarrer le moteur au besoin", default=True)
-    reduction: FloatProperty(name="Taille pendant le mouvement", default=0.5, min=0.2, max=1.0, subtype="FACTOR", description="Image réduite pendant que la vue bouge, pleine ensuite")
-    delai_plein: FloatProperty(name="Délai avant l'image pleine", default=0.2, min=0.0, max=2.0, subtype="TIME_ABSOLUTE", unit="TIME_ABSOLUTE")
+    reduction: FloatProperty(name="Taille pendant le mouvement", default=0.5, min=0.2, max=1.0, subtype="FACTOR", description="Pendant que la vue bouge, l'image est d'abord rendue réduite (plus vite), puis pleine dès qu'elle s'arrête")
     srgb_viewport: BoolProperty(name="Couleurs linéaires vers la vue", default=True, description="La vue 3D de Blender encode elle-même ses couleurs en sRGB. Décoche si l'objet lourd paraît délavé ou trop sombre par rapport à Blender")
+    contour_cache: FloatProperty(name="Contour caché", default=0.5, min=0.0, max=1.0, subtype="FACTOR", description="Opacité du contour de sélection là où un objet de Blender le cache")
     methode: EnumProperty(
         name="Masquer l'objet dans Blender par",
         items=[
@@ -620,6 +869,7 @@ class AryadnePreferences(bpy.types.AddonPreferences):
         ],
         default="MODIF",
     )
+    journal: BoolProperty(name="Journal de débogage", default=False, update=maj_journal, description="Écrit dans la console de Blender chaque étape de chaque image (demande, rendu, réception, texture, dessin) et chaque envoi de maillage, avec leurs temps")
 
     def draw(self, context):
         l = self.layout
@@ -628,9 +878,10 @@ class AryadnePreferences(bpy.types.AddonPreferences):
             l.label(text="Trouvé : " + exe_par_defaut(), icon="CHECKMARK")
         l.prop(self, "demarrage_auto")
         l.prop(self, "reduction")
-        l.prop(self, "delai_plein")
         l.prop(self, "methode")
         l.prop(self, "srgb_viewport")
+        l.prop(self, "contour_cache")
+        l.prop(self, "journal")
         etat_ui(l)
 
 
@@ -646,6 +897,19 @@ def etat_ui(l):
         l.label(text=G.erreur[:120], icon="ERROR")
 
 
+class ARYADNE_OT_signaler(bpy.types.Operator):
+    bl_idname = "aryadne.signaler"
+    bl_label = "Message d'Aryadne"
+    bl_options = {"INTERNAL"}
+
+    texte: StringProperty()
+    niveau: StringProperty(default="WARNING")
+
+    def execute(self, context):
+        self.report({self.niveau if self.niveau in {"INFO", "WARNING", "ERROR"} else "WARNING"}, self.texte)
+        return {"FINISHED"}
+
+
 class ARYADNE_OT_demarrer(bpy.types.Operator):
     bl_idname = "aryadne.demarrer"
     bl_label = "Démarrer le moteur"
@@ -655,8 +919,6 @@ class ARYADNE_OT_demarrer(bpy.types.Operator):
         if not demarrer():
             self.report({"ERROR"}, G.erreur)
             return {"CANCELLED"}
-        for o in lourds_partout():
-            masquer_blender(o)
         redessiner()
         return {"FINISHED"}
 
@@ -691,7 +953,7 @@ class ARYADNE_OT_scene_lourde(bpy.types.Operator):
         o.select_set(True)
         context.view_layer.objects.active = o
         o.aryadne_lourd = True
-        self.report({"INFO"}, "%d triangles créés en %.1f s" % (len(o.data.polygons), time.perf_counter() - t0))
+        self.report({"INFO"}, "%d faces créées en %.1f s" % (len(o.data.polygons), time.perf_counter() - t0))
         return {"FINISHED"}
 
 
@@ -715,7 +977,7 @@ class VIEW3D_PT_aryadne(bpy.types.Panel):
             if s.get("triangles"):
                 c.label(text="%s triangles" % format(s["triangles"], ",").replace(",", " "))
             if s.get("envoi_ms") is not None:
-                c.label(text="Envoi : %.0f ms" % s["envoi_ms"])
+                c.label(text="Lecture : %.0f ms" % s["envoi_ms"])
             if s.get("image_ms") is not None:
                 c.label(text="Image %s : %.0f ms" % (s.get("image", ""), s["image_ms"]))
         l.operator("aryadne.scene_lourde", icon="MESH_UVSPHERE")
@@ -725,11 +987,12 @@ def menu_ajout(self, context):
     self.layout.operator("aryadne.scene_lourde", text="Sphère lourde (Aryadne)", icon="MESH_UVSPHERE")
 
 
-CLASSES = (AryadnePreferences, ARYADNE_OT_demarrer, ARYADNE_OT_arreter, ARYADNE_OT_scene_lourde, VIEW3D_PT_aryadne)
+CLASSES = (AryadnePreferences, ARYADNE_OT_signaler, ARYADNE_OT_demarrer, ARYADNE_OT_arreter, ARYADNE_OT_scene_lourde, VIEW3D_PT_aryadne)
 HANDLERS = (
     (bpy.app.handlers.depsgraph_update_post, apres_depsgraph),
     (bpy.app.handlers.save_pre, avant_sauvegarde),
     (bpy.app.handlers.save_post, apres_sauvegarde),
+    (bpy.app.handlers.load_pre, avant_chargement),
     (bpy.app.handlers.load_post, apres_chargement),
     (bpy.app.handlers.undo_post, apres_annuler),
     (bpy.app.handlers.redo_post, apres_annuler),
@@ -737,6 +1000,8 @@ HANDLERS = (
 
 
 def register():
+    # Un retour après désactivation repart d'un état neuf (le module peut être gardé par Blender)
+    G.__init__()
     for c in CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Object.aryadne_lourd = BoolProperty(name="Affichage lourd (Aryadne)", description="Le moteur Aryadne dessine cet objet : très rapide pour les maillages de millions de triangles", default=False, update=maj_lourd)
@@ -746,9 +1011,16 @@ def register():
             liste.append(f)
     G.handle = bpy.types.SpaceView3D.draw_handler_add(dessiner, (), "WINDOW", "POST_VIEW")
     bpy.types.VIEW3D_MT_mesh_add.append(menu_ajout)
+    try:
+        journal.actif[0] = bool(prefs().journal)
+    except Exception:
+        pass
+    bpy.app.timers.register(reprendre, first_interval=0.2)
 
 
 def unregister():
+    from . import dessin
+
     arreter()
     # Tout redevient comme avant : plus de modificateur, affichage d'origine
     for o in bpy.data.objects:
@@ -757,8 +1029,9 @@ def unregister():
     g = bpy.data.node_groups.get(maillage.NOM_GROUPE)
     if g is not None and g.users == 0:
         bpy.data.node_groups.remove(g)
-    if bpy.app.timers.is_registered(tic):
-        bpy.app.timers.unregister(tic)
+    for f in (tic, reprendre):
+        if bpy.app.timers.is_registered(f):
+            bpy.app.timers.unregister(f)
     if G.handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(G.handle, "WINDOW")
         G.handle = None
@@ -768,6 +1041,9 @@ def unregister():
     bpy.types.VIEW3D_MT_mesh_add.remove(menu_ajout)
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
+    G.vues.clear()
+    dessin.vider_caches()
+    journal.actif[0] = False
     # Les cases cochées restent dans le fichier (propriétés), sans effet sans l'add-on
     del bpy.types.Object.aryadne_lourd
     del bpy.types.Object.aryadne_uid

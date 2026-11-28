@@ -4,8 +4,11 @@
 //! commandes en lignes JSON sur l'entrée standard, une réponse JSON par ligne sur la sortie
 //! standard. Les données lourdes passent par des fichiers projetés en mémoire (memmap2) :
 //! - à l'aller, le client écrit sommets et triangles dans un fichier et en donne le chemin ;
-//! - au retour, le moteur écrit chaque image (RGBA8 et profondeur f32) dans un fichier à deux
-//!   cases : l'image n va dans la case n % 2, pendant que le client lit encore l'autre.
+//! - au retour, le moteur écrit chaque image (RGBA8, profondeur f32, identifiants) dans un fichier
+//!   à trois cases : l'image n va dans la case n % 3, pendant que le client lit encore les autres.
+//!
+//! Une tâche lit l'entrée pendant que le moteur rend : une demande d'image plus récente pour la
+//! même vue (« flux ») annule celle en cours, et les maillages se chargent en arrière-plan.
 //!
 //! La caméra est donnée par des matrices quelconques (celles de Blender telles quelles), et la
 //! profondeur rendue suit la convention de la fenêtre OpenGL de Blender : 0 au plan proche,
@@ -17,7 +20,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 type V3 = [f32; 3];
@@ -25,7 +30,9 @@ type V3 = [f32; 3];
 pub type M4 = [[f32; 4]; 4];
 
 /// Version du protocole : augmente quand une commande change de sens
-pub const PROTOCOLE: u32 = 1;
+pub const PROTOCOLE: u32 = 2;
+/// Nombre de cases d'image du fichier partagé
+pub const CASES: usize = 3;
 /// Signature au début du fichier d'images
 pub const MAGIE: &[u8; 4] = b"ARYI";
 /// Taille de l'en-tête du fichier d'images
@@ -109,9 +116,12 @@ pub struct Objet {
     pub visible: bool,
     /// Numéro écrit dans le tampon d'identifiants (choisi par le client, jamais 0)
     pub num: u32,
+    /// Version de la géométrie donnée par le client (rendue avec chaque image)
+    pub version: u64,
 }
 
 impl Objet {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(pos: Vec<V3>, tris: Vec<[u32; 3]>, matrice: M4, couleur: [f32; 4]) -> Objet {
         Self::complet(pos, tris, vec![], vec![], matrice, vec![Mat { c: couleur, ..Default::default() }])
     }
@@ -129,8 +139,45 @@ impl Objet {
         let tris: Vec<[u32; 3]> = tris.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(t, _)| t).collect();
         let nrm = vertex_normals(&pos, &tris);
         let mats = if mats.is_empty() { vec![Mat::default()] } else { mats };
-        Objet { pos, nrm, tris, mat, aretes, matrice, mats, fil: [0.0, 0.0, 0.0, 1.0], visible: true, num: 1 }
+        Objet { pos, nrm, tris, mat, aretes, matrice, mats, fil: [0.0, 0.0, 0.0, 1.0], visible: true, num: 1, version: 0 }
     }
+    /// Depuis la forme d'un maillage Blender : sommet de chaque coin, coins de chaque triangle,
+    /// face de chaque triangle, et matériau de chaque face (vide : le premier). Les triangles d'une
+    /// face se suivent ; une face de n coins donne n - 2 triangles. Les arêtes réelles sont les côtés
+    /// qui joignent deux coins voisins de leur face.
+    pub fn depuis_coins(pos: Vec<V3>, coins: &[u32], tri_coins: &[[u32; 3]], tri_faces: &[u32], mat_faces: &[u32], matrice: M4, mats: Vec<Mat>) -> Result<Objet, String> {
+        use rayon::prelude::*;
+        let nc = coins.len() as u32;
+        if tri_faces.len() != tri_coins.len() {
+            return Err("autant de faces que de triangles attendues".into());
+        }
+        let tris: Vec<[u32; 3]> = tri_coins.par_iter().map(|t| t.map(|c| if c < nc { coins[c as usize] } else { u32::MAX })).collect();
+        // Taille de chaque face : ses triangles + 2
+        let nf = tri_faces.iter().copied().max().map_or(0, |m| m as usize + 1);
+        let mut ntri = vec![0u32; nf];
+        for &f in tri_faces {
+            ntri[f as usize] += 1;
+        }
+        let aretes: Vec<u8> = if ntri.iter().all(|&n| n <= 1) {
+            vec![]
+        } else {
+            tri_coins
+                .par_iter()
+                .zip(tri_faces.par_iter())
+                .map(|(t, &f)| {
+                    let n = ntri[f as usize] as i64 + 2;
+                    let voisins = |a: u32, b: u32| {
+                        let d = (b as i64 - a as i64).rem_euclid(n);
+                        d == 1 || d == n - 1
+                    };
+                    (voisins(t[0], t[1]) as u8) | ((voisins(t[1], t[2]) as u8) << 1) | ((voisins(t[2], t[0]) as u8) << 2)
+                })
+                .collect()
+        };
+        let mat: Vec<u16> = if mat_faces.is_empty() { vec![] } else { tri_faces.par_iter().map(|&f| mat_faces.get(f as usize).copied().unwrap_or(0).min(u16::MAX as u32) as u16).collect() };
+        Ok(Self::complet(pos, tris, mat, aretes, matrice, mats))
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn tri_count(&self) -> usize {
         self.tris.len()
     }
@@ -252,7 +299,7 @@ pub struct Vue {
     pub persp: bool,
 }
 
-/// Fichier d'images à deux cases, partagé avec le client
+/// Fichier d'images à trois cases, partagé avec le client
 pub struct Sortie {
     pub chemin: PathBuf,
     map: MmapMut,
@@ -269,13 +316,23 @@ impl Sortie {
     fn creer(cap: usize, seq: u32) -> Result<Sortie, String> {
         let chemin = std::env::temp_dir().join(format!("aryadne-moteur-{}-{seq}.img", std::process::id()));
         let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&chemin).map_err(|e| e.to_string())?;
-        f.set_len((ENTETE + 2 * cap * 12) as u64).map_err(|e| e.to_string())?;
+        f.set_len((ENTETE + CASES * cap * 12) as u64).map_err(|e| e.to_string())?;
         let mut map = unsafe { MmapMut::map_mut(&f) }.map_err(|e| e.to_string())?;
         map[0..4].copy_from_slice(MAGIE);
         map[4..8].copy_from_slice(&PROTOCOLE.to_le_bytes());
         map[8..12].copy_from_slice(&(cap as u32).to_le_bytes());
+        map[12..16].copy_from_slice(&(CASES as u32).to_le_bytes());
         Ok(Sortie { chemin, map, cap })
     }
+}
+
+/// Un objet lu et préparé, pas encore dans la scène
+pub struct Pret {
+    pub id: String,
+    pub objet: Objet,
+    num: Option<u64>,
+    lecture_ms: f64,
+    total_ms: f64,
 }
 
 /// L'état du moteur : la scène, la vue, le fichier d'images
@@ -336,6 +393,13 @@ fn couleur(v: &Value) -> [f32; 4] {
 }
 
 impl Moteur {
+    fn lire_sommets(map: &[u8], sommets: usize) -> Result<Vec<V3>, String> {
+        use rayon::prelude::*;
+        let b = map.get(..sommets * 12).ok_or_else(|| format!("fichier trop court ({} octets) pour {sommets} sommets", map.len()))?;
+        let rd = |b: &[u8], i: usize| f32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        Ok(b.par_chunks_exact(12).map(|c| [rd(c, 0), rd(c, 4), rd(c, 8)].map(|x| if x.is_finite() { x } else { 0.0 })).collect())
+    }
+
     /// Lit sommets (f32 × 3) puis triangles (u32 × 3) dans un fichier écrit par le client
     pub fn lire_maillage(chemin: &str, sommets: usize, triangles: usize, decalage_tris: Option<usize>) -> Result<(Vec<V3>, Vec<[u32; 3]>), String> {
         use rayon::prelude::*;
@@ -429,12 +493,19 @@ impl Moteur {
     }
 
     /// Une commande JSON, sa réponse JSON
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn commande(&mut self, ligne: &str) -> (Value, bool) {
-        let t0 = Instant::now();
         let v: Value = match serde_json::from_str(ligne) {
             Ok(v) => v,
             Err(e) => return (json!({"ok": false, "erreur": format!("JSON illisible : {e}")}), false),
         };
+        self.commande_valeur(&v, &|| false)
+    }
+
+    /// Une commande déjà lue ; `annule` dit si l'image en cours est devenue inutile
+    pub fn commande_valeur(&mut self, v: &Value, annule: &(dyn Fn() -> bool + Sync)) -> (Value, bool) {
+        let t0 = Instant::now();
+        let v = v.clone();
         let cmd = v["cmd"].as_str().unwrap_or("").to_string();
         let mut quitter = false;
         let r = match cmd.as_str() {
@@ -445,13 +516,14 @@ impl Moteur {
                 let id = v["id"].as_str().unwrap_or("");
                 if self.objets.remove(id).is_some() { Ok(json!({"id": id})) } else { Err(format!("objet inconnu : {id}")) }
             }
+            "version" => Ok(json!({"moteur": "aryadne", "version": env!("CARGO_PKG_VERSION"), "protocole": PROTOCOLE})),
             "vider" => {
                 self.objets.clear();
                 Ok(json!({}))
             }
             "vue" => self.cmd_vue(&v).map(|_| json!({})),
             "eclairage" => self.cmd_eclairage(&v).map(|_| json!({})),
-            "image" => self.cmd_image(&v),
+            "image" => self.cmd_image(&v, annule),
             "scene" => Ok(json!({
                 "objets": self.objets.len(),
                 "triangles": self.objets.values().map(|o| o.tris.len()).sum::<usize>(),
@@ -480,33 +552,68 @@ impl Moteur {
     }
 
     fn cmd_objet(&mut self, v: &Value) -> Result<Value, String> {
+        let pret = Self::preparer_objet(v)?;
+        Ok(self.installer_objet(pret))
+    }
+
+    /// Lit le maillage d'une commande « objet » et prépare l'objet (normales, arêtes) : le plus
+    /// long, sans toucher à la scène, donc faisable en arrière-plan.
+    pub fn preparer_objet(v: &Value) -> Result<Pret, String> {
         let id = v["id"].as_str().ok_or("champ « id » manquant")?.to_string();
         let chemin = v["fichier"].as_str().ok_or("champ « fichier » manquant")?;
         let ns = v["sommets"].as_u64().ok_or("champ « sommets » manquant")? as usize;
         let nt = v["triangles"].as_u64().ok_or("champ « triangles » manquant")? as usize;
         let t0 = Instant::now();
-        let (pos, tris) = Self::lire_maillage(chemin, ns, nt, v["decalage_triangles"].as_u64().map(|x| x as usize))?;
-        let lu = t0.elapsed().as_secs_f64() * 1000.0;
         let ou = |k: &str| v[k].as_u64().map(|x| x as usize);
-        let (mat, aretes) = Self::lire_extras(chemin, nt, ou("decalage_materiaux"), ou("decalage_aretes"))?;
         let matrice = if v["matrice"].is_null() { IDENTITE } else { m4(&v["matrice"])? };
         let mats: Vec<Mat> = match v["couleurs"].as_array() {
             Some(a) if !a.is_empty() => a.iter().map(mat_of).collect(),
             _ => vec![Mat { c: couleur(&v["couleur"]), ..Default::default() }],
         };
-        let mut o = Objet::complet(pos, tris, mat, aretes, matrice, mats);
+        let (mut o, lu) = if let Some(nc) = ou("coins") {
+            // Forme Blender : coins, coins des triangles, face des triangles, matériau des faces
+            let f = std::fs::File::open(chemin).map_err(|e| format!("{chemin} : {e}"))?;
+            let map = unsafe { Mmap::map(&f) }.map_err(|e| e.to_string())?;
+            let pos = Self::lire_sommets(&map, ns)?;
+            let u32s = |o: usize, n: usize, quoi: &str| -> Result<Vec<u32>, String> {
+                use rayon::prelude::*;
+                let b = map.get(o..o + n * 4).ok_or_else(|| format!("fichier trop court pour {quoi}"))?;
+                Ok(b.par_chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+            };
+            let coins = u32s(ou("decalage_coins").ok_or("champ « decalage_coins » manquant")?, nc, "les coins")?;
+            let tc = u32s(ou("decalage_tri_coins").ok_or("champ « decalage_tri_coins » manquant")?, nt * 3, "les triangles")?;
+            let tri_coins: Vec<[u32; 3]> = tc.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+            let tri_faces = u32s(ou("decalage_tri_faces").ok_or("champ « decalage_tri_faces » manquant")?, nt, "les faces des triangles")?;
+            let mat_faces = match (ou("decalage_materiaux_faces"), ou("faces")) {
+                (Some(o), Some(nf)) => u32s(o, nf, "les matériaux")?,
+                _ => vec![],
+            };
+            let lu = t0.elapsed().as_secs_f64() * 1000.0;
+            (Objet::depuis_coins(pos, &coins, &tri_coins, &tri_faces, &mat_faces, matrice, mats)?, lu)
+        } else {
+            let (pos, tris) = Self::lire_maillage(chemin, ns, nt, ou("decalage_triangles"))?;
+            let lu = t0.elapsed().as_secs_f64() * 1000.0;
+            let (mat, aretes) = Self::lire_extras(chemin, nt, ou("decalage_materiaux"), ou("decalage_aretes"))?;
+            (Objet::complet(pos, tris, mat, aretes, matrice, mats), lu)
+        };
         if let Some(c) = v["fil_couleur"].as_array() {
             o.fil = couleur(&Value::Array(c.clone()));
         }
+        o.version = v["version"].as_u64().unwrap_or(0);
+        Ok(Pret { id, objet: o, num: v["num"].as_u64(), lecture_ms: lu, total_ms: t0.elapsed().as_secs_f64() * 1000.0 })
+    }
+
+    /// Met dans la scène un objet préparé ; rend la réponse
+    pub fn installer_objet(&mut self, p: Pret) -> Value {
+        let Pret { id, mut objet, num, lecture_ms, total_ms } = p;
         // Sans numéro donné : le premier libre
-        o.num = match v["num"].as_u64() {
+        objet.num = match num {
             Some(n) if n > 0 && n < u32::MAX as u64 => n as u32,
             _ => (1..).find(|n| !self.objets.iter().any(|(k, x)| x.num == *n && *k != id)).unwrap_or(1),
         };
-        let n = o.tris.len();
-        let num = o.num;
-        self.objets.insert(id.clone(), o);
-        Ok(json!({"id": id, "num": num, "triangles": n, "lecture_ms": (lu * 100.0).round() / 100.0}))
+        let (n, num, version) = (objet.tris.len(), objet.num, objet.version);
+        self.objets.insert(id.clone(), objet);
+        json!({"id": id, "num": num, "triangles": n, "version": version, "lecture_ms": (lecture_ms * 100.0).round() / 100.0, "preparation_ms": (total_ms * 100.0).round() / 100.0})
     }
 
     fn cmd_modifier(&mut self, v: &Value) -> Result<Value, String> {
@@ -544,7 +651,30 @@ impl Moteur {
         Ok(())
     }
 
-    fn cmd_image(&mut self, v: &Value) -> Result<Value, String> {
+    /// État des objets envoyé avec une image : matrice, visibilité, couleurs, pris au même instant
+    /// que la vue. Rend l'ensemble des objets à montrer (None : tous ceux qui sont visibles).
+    fn etat_objets(&mut self, v: &Value) -> Result<Option<HashSet<String>>, String> {
+        let Some(m) = v["objets"].as_object() else { return Ok(None) };
+        let mut montres = HashSet::new();
+        for (id, e) in m {
+            let Some(o) = self.objets.get_mut(id) else { continue };
+            if !e["matrice"].is_null() {
+                o.matrice = m4(&e["matrice"])?;
+            }
+            if let Some(a) = e["couleurs"].as_array().filter(|a| !a.is_empty()) {
+                o.mats = a.iter().map(mat_of).collect();
+            }
+            if !e["fil_couleur"].is_null() {
+                o.fil = couleur(&e["fil_couleur"]);
+            }
+            if e["visible"].as_bool().unwrap_or(true) {
+                montres.insert(id.clone());
+            }
+        }
+        Ok(Some(montres))
+    }
+
+    fn cmd_image(&mut self, v: &Value, annule: &(dyn Fn() -> bool + Sync)) -> Result<Value, String> {
         // La vue peut venir avec la demande (un seul message par image)
         if !v["vue"].is_null() {
             self.cmd_vue(v)?;
@@ -552,6 +682,7 @@ impl Moteur {
         if v["eclairage"].is_object() {
             self.cmd_eclairage(&v["eclairage"])?;
         }
+        let montres = self.etat_objets(v)?;
         let vue = self.vue.ok_or("pas encore de vue : envoie d'abord « vue »")?;
         let need = vue.w * vue.h;
         if self.sortie.as_ref().is_none_or(|s| s.cap < need) {
@@ -569,17 +700,24 @@ impl Moteur {
             }
         }
         let numero = self.numero + 1;
-        let k = (numero % 2) as usize;
+        let k = (numero % CASES as u64) as usize;
         let t0 = Instant::now();
         let s = self.sortie.as_mut().unwrap();
         let cap = s.cap;
         let off = Sortie::decalage(cap, k);
         let head = 16 + k * 16;
+        // La case est d'abord marquée invalide (numéro 0) : un client qui la lirait encore le verra
+        s.map[head..head + 8].copy_from_slice(&0u64.to_le_bytes());
+        std::sync::atomic::fence(Ordering::Release);
         s.map[head + 8..head + 12].copy_from_slice(&(vue.w as u32).to_le_bytes());
         s.map[head + 12..head + 16].copy_from_slice(&(vue.h as u32).to_le_bytes());
         let (rgba, rest) = s.map[off..off + cap * 12].split_at_mut(cap * 4);
         let (depth, ids) = rest.split_at_mut(cap * 4);
-        let stats = rendre(&self.objets, &vue, &self.eclairage, &mut rgba[..need * 4], &mut depth[..need * 4], &mut ids[..need * 4]);
+        let objets: Vec<(&String, &Objet)> = self.objets.iter().filter(|(id, o)| o.visible && montres.as_ref().is_none_or(|m| m.contains(*id))).collect();
+        let Some(stats) = rendre_choisis(&objets, &vue, &self.eclairage, &mut rgba[..need * 4], &mut depth[..need * 4], &mut ids[..need * 4], annule) else {
+            return Ok(json!({"annule": true, "rendu_ms": (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0}));
+        };
+        let versions: serde_json::Map<String, Value> = objets.iter().map(|(id, o)| ((*id).clone(), json!(o.version))).collect();
         // Le numéro en dernier : une case dont le numéro est celui annoncé est complète
         std::sync::atomic::fence(Ordering::Release);
         s.map[head..head + 8].copy_from_slice(&numero.to_le_bytes());
@@ -597,6 +735,7 @@ impl Moteur {
             "triangles": stats.0,
             "trace_ms": (stats.1 * 100.0).round() / 100.0,
             "rendu_ms": (ms * 100.0).round() / 100.0,
+            "versions": versions,
         }))
     }
 }
@@ -604,7 +743,18 @@ impl Moteur {
 /// Rendu de la scène : `rgba` (w × h × 4 octets, sRGB), `depth` (w × h f32 petit-boutistes,
 /// 0 proche, 1 lointain, 1 aussi pour le fond) et `ids` (numéro de l'objet visible, u32, 0 pour
 /// le fond), lignes de bas en haut. Rend (triangles tracés, ms du tracé).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rendre(objets: &BTreeMap<String, Objet>, vue: &Vue, ecl: &Eclairage, rgba: &mut [u8], depth: &mut [u8], ids: &mut [u8]) -> (usize, f64) {
+    let choisis: Vec<(&String, &Objet)> = objets.iter().filter(|(_, o)| o.visible).collect();
+    rendre_choisis(&choisis, vue, ecl, rgba, depth, ids, &|| false).unwrap_or((0, 0.0))
+}
+
+/// Triangles tracés d'un coup avant de regarder si l'image est encore voulue
+const MORCEAU_ANNULABLE: usize = 1 << 19;
+
+/// Rendu des objets donnés, abandonné (None) dès que `annule` dit vrai : une image plus récente
+/// est demandée pour la même vue
+pub fn rendre_choisis(objets: &[(&String, &Objet)], vue: &Vue, ecl: &Eclairage, rgba: &mut [u8], depth: &mut [u8], ids: &mut [u8], annule: &(dyn Fn() -> bool + Sync)) -> Option<(usize, f64)> {
     use rayon::prelude::*;
     let (w, h) = (vue.w, vue.h);
     let t0 = Instant::now();
@@ -620,9 +770,12 @@ pub fn rendre(objets: &BTreeMap<String, Objet>, vue: &Vue, ecl: &Eclairage, rgba
     }
     let mut passes: Vec<Passe> = vec![];
     let mut first = 0u64;
-    for o in objets.values().filter(|o| o.visible && !o.tris.is_empty()) {
+    for o in objets.iter().map(|(_, o)| *o).filter(|o| !o.tris.is_empty()) {
         if first + o.tris.len() as u64 >= u32::MAX as u64 {
             break;
+        }
+        if annule() {
+            return None;
         }
         let mvp = mul(&vp, &o.matrice);
         let (screen, ndc): (Vec<[f32; 3]>, Vec<f32>) = o.pos.par_iter().map(|p| projeter(&mvp, *p, w as f32, h as f32, vue.persp)).unzip();
@@ -630,7 +783,12 @@ pub fn rendre(objets: &BTreeMap<String, Objet>, vue: &Vue, ecl: &Eclairage, rgba
         let mv = mul(&vue.vue, &o.matrice);
         let det = mv[0][0] * (mv[1][1] * mv[2][2] - mv[1][2] * mv[2][1]) - mv[0][1] * (mv[1][0] * mv[2][2] - mv[1][2] * mv[2][0]) + mv[0][2] * (mv[1][0] * mv[2][1] - mv[1][1] * mv[2][0]);
         let cull = if ecl.culling && ecl.mode != Mode::Fil { if det >= 0.0 { 1 } else { -1 } } else { 0 };
-        visibility_pass(&screen, &o.tris, w, h, vue.persp, first as u32, cull, &vis);
+        for (k, morceau) in o.tris.chunks(MORCEAU_ANNULABLE).enumerate() {
+            if k > 0 && annule() {
+                return None;
+            }
+            visibility_pass(&screen, morceau, w, h, vue.persp, (first + (k * MORCEAU_ANNULABLE) as u64) as u32, cull, &vis, true);
+        }
         passes.push(Passe { first: first as u32, o, screen, ndc, nmat: normal_matrix(&mv) });
         first += o.tris.len() as u64;
     }
@@ -638,7 +796,13 @@ pub fn rendre(objets: &BTreeMap<String, Objet>, vue: &Vue, ecl: &Eclairage, rgba
     let trace = t0.elapsed().as_secs_f64() * 1000.0;
     let lampes: Vec<(Lampe, V3)> = ecl.lampes.iter().map(|l| (*l, norm([l.direction[0], l.direction[1], l.direction[2] + 1.0]))).collect();
     let fil = ecl.fil || ecl.mode == Mode::Fil;
+    if annule() {
+        return None;
+    }
     rgba.par_chunks_mut(w * 4).zip(depth.par_chunks_mut(w * 4)).zip(ids.par_chunks_mut(w * 4)).enumerate().for_each(|(y, ((rgba, depth), ids))| {
+        if annule() {
+            return;
+        }
         for x in 0..w {
             let v = vis[y * w + x].load(Ordering::Relaxed);
             let (px, dp, id) = (&mut rgba[x * 4..x * 4 + 4], &mut depth[x * 4..x * 4 + 4], &mut ids[x * 4..x * 4 + 4]);
@@ -745,7 +909,10 @@ pub fn rendre(objets: &BTreeMap<String, Objet>, vue: &Vue, ecl: &Eclairage, rgba
             px.copy_from_slice(&[out[0], out[1], out[2], (mat.c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8]);
         }
     });
-    (tris, trace)
+    if annule() {
+        return None;
+    }
+    Some((tris, trace))
 }
 
 /// Éclairage de studio : lumières fixées à la vue, enveloppe douce pour les lumières larges,
@@ -782,8 +949,9 @@ fn ombrer(lampes: &[(Lampe, V3)], ecl: &Eclairage, n: V3, mat: &Mat) -> [f32; 3]
     [0, 1, 2].map(|k| diff_c[k] * dl[k] + spec_c[k] * fres * sl[k])
 }
 
-/// Boucle du serveur : une commande par ligne, une réponse par ligne. S'arrête sur « quitter »
-/// ou quand l'entrée se ferme (le client est parti).
+/// Boucle du serveur, sans tâche de lecture (une commande après l'autre) : une commande par
+/// ligne, une réponse par ligne. S'arrête sur « quitter » ou quand l'entrée se ferme.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn servir(entree: impl BufRead, mut sortie: impl Write) -> std::io::Result<()> {
     let mut m = Moteur::default();
     for ligne in entree.lines() {
@@ -801,12 +969,174 @@ pub fn servir(entree: impl BufRead, mut sortie: impl Write) -> std::io::Result<(
     Ok(())
 }
 
+/// Ce que la tâche de lecture passe à la boucle du moteur
+enum Entree {
+    Ligne { v: Value, recu: Instant, seq: u64 },
+    /// Un maillage lu en arrière-plan
+    Pret { v: Value, recu: Instant, ticket: u64, r: Result<Pret, String> },
+    Fin,
+}
+
+/// File partagée entre la lecture de l'entrée, les chargements et la boucle du moteur
+struct Partage {
+    file: Mutex<VecDeque<Entree>>,
+    signal: Condvar,
+    /// Numéro de la dernière demande d'image reçue, par flux (une vue de Blender)
+    flux: Mutex<HashMap<String, Arc<AtomicU64>>>,
+}
+
+impl Partage {
+    fn pousser(&self, e: Entree) {
+        self.file.lock().unwrap_or_else(|e| e.into_inner()).push_back(e);
+        self.signal.notify_one();
+    }
+    fn prendre(&self) -> Entree {
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(e) = f.pop_front() {
+                return e;
+            }
+            f = self.signal.wait(f).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    fn dernier(&self, flux: &str) -> Arc<AtomicU64> {
+        self.flux.lock().unwrap_or_else(|e| e.into_inner()).entry(flux.to_string()).or_default().clone()
+    }
+}
+
+fn flux_de(v: &Value) -> Option<String> {
+    match &v["flux"] {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn ms_depuis(t: Instant) -> f64 {
+    (t.elapsed().as_secs_f64() * 100000.0).round() / 100.0
+}
+
+/// Boucle du serveur avec une tâche de lecture : pendant un rendu, les commandes suivantes sont
+/// déjà lues. Une demande d'image dont le flux a reçu une demande plus récente est abandonnée
+/// (réponse `"annule": true`), même en cours de rendu. Les maillages (« objet ») se lisent dans
+/// une autre tâche : les images continuent pendant ce temps avec l'ancienne géométrie, et la
+/// réponse arrive quand l'objet est en place.
+pub fn servir_fils<R: BufRead + Send + 'static>(entree: R, mut sortie: impl Write) -> std::io::Result<()> {
+    let p = Arc::new(Partage { file: Mutex::new(VecDeque::new()), signal: Condvar::new(), flux: Mutex::new(HashMap::new()) });
+    let lecteur = p.clone();
+    std::thread::spawn(move || {
+        let mut seq = 0u64;
+        for ligne in entree.lines() {
+            let Ok(ligne) = ligne else { break };
+            if ligne.trim().is_empty() {
+                continue;
+            }
+            seq += 1;
+            let v = serde_json::from_str::<Value>(&ligne).unwrap_or_else(|e| json!({"cmd": "", "illisible": format!("JSON illisible : {e}")}));
+            if v["cmd"] == "image" {
+                if let Some(f) = flux_de(&v) {
+                    lecteur.dernier(&f).store(seq, Ordering::SeqCst);
+                }
+            }
+            lecteur.pousser(Entree::Ligne { v, recu: Instant::now(), seq });
+        }
+        lecteur.pousser(Entree::Fin);
+    });
+    let mut m = Moteur::default();
+    // Dernier chargement demandé par objet : un chargement remplacé ou retiré entre-temps est jeté
+    let mut tickets: HashMap<String, u64> = HashMap::new();
+    let mut ticket = 0u64;
+    let mut ecrire = |r: Value| -> std::io::Result<()> {
+        writeln!(sortie, "{r}")?;
+        sortie.flush()
+    };
+    let avec_n = |mut r: Value, v: &Value| {
+        if let Some(n) = v.get("n") {
+            r["n"] = n.clone();
+        }
+        r
+    };
+    loop {
+        match p.prendre() {
+            Entree::Fin => break,
+            Entree::Ligne { v, recu, seq } => {
+                if let Some(e) = v["illisible"].as_str() {
+                    ecrire(json!({"ok": false, "erreur": e}))?;
+                    continue;
+                }
+                let cmd = v["cmd"].as_str().unwrap_or("").to_string();
+                match cmd.as_str() {
+                    "objet" => {
+                        let Some(id) = v["id"].as_str().map(str::to_string) else {
+                            ecrire(avec_n(json!({"ok": false, "cmd": "objet", "erreur": "champ « id » manquant"}), &v))?;
+                            continue;
+                        };
+                        ticket += 1;
+                        tickets.insert(id, ticket);
+                        let (t, part) = (ticket, p.clone());
+                        std::thread::spawn(move || {
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Moteur::preparer_objet(&v))).unwrap_or_else(|_| Err("lecture du maillage interrompue".into()));
+                            part.pousser(Entree::Pret { v, recu, ticket: t, r });
+                        });
+                        continue;
+                    }
+                    "retirer" => {
+                        if let Some(id) = v["id"].as_str() {
+                            tickets.remove(id);
+                        }
+                    }
+                    "vider" => tickets.clear(),
+                    _ => {}
+                }
+                let dernier = if cmd == "image" { flux_de(&v).map(|f| p.dernier(&f)) } else { None };
+                let attente = ms_depuis(recu);
+                if dernier.as_ref().is_some_and(|d| d.load(Ordering::SeqCst) != seq) {
+                    // Une image plus récente attend déjà pour cette vue
+                    ecrire(avec_n(json!({"ok": true, "cmd": "image", "annule": true, "attente_ms": attente, "ms": 0.0}), &v))?;
+                    continue;
+                }
+                // En cours de rendu, seule une image marquée « annulable » (l'image pleine d'une vue
+                // arrêtée) est abandonnée : celles du mouvement vont au bout, sinon un mouvement
+                // continu n'en finirait aucune
+                let annulable = v["annulable"].as_bool().unwrap_or(false);
+                let annule = || annulable && dernier.as_ref().is_some_and(|d| d.load(Ordering::Relaxed) != seq);
+                let (mut r, quitter) = m.commande_valeur(&v, &annule);
+                r["attente_ms"] = json!(attente);
+                ecrire(r)?;
+                if quitter {
+                    break;
+                }
+            }
+            Entree::Pret { v, recu, ticket: t, r } => {
+                let id = v["id"].as_str().unwrap_or("").to_string();
+                let mut out = if tickets.get(&id) == Some(&t) {
+                    tickets.remove(&id);
+                    match r {
+                        Ok(pret) => {
+                            let mut o = m.installer_objet(pret);
+                            o["ok"] = json!(true);
+                            o
+                        }
+                        Err(e) => json!({"ok": false, "erreur": e, "id": id}),
+                    }
+                } else {
+                    json!({"ok": false, "remplace": true, "erreur": "chargement remplacé ou objet retiré", "id": id})
+                };
+                out["cmd"] = json!("objet");
+                out["ms"] = json!(ms_depuis(recu));
+                ecrire(avec_n(out, &v))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `aryadne --moteur`
 pub fn run() {
     eprintln!("aryadne {} : moteur prêt (protocole {PROTOCOLE}), commandes JSON sur l'entrée standard", env!("CARGO_PKG_VERSION"));
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    if let Err(e) = servir(stdin.lock(), stdout.lock()) {
+    if let Err(e) = servir_fils(std::io::BufReader::new(stdin), stdout.lock()) {
         eprintln!("moteur : {e}");
     }
 }
@@ -1023,5 +1353,195 @@ mod tests {
         assert!((0..64).any(|x| im[(32 * 64 + x) * 4 + 3] > 0 && im[(32 * 64 + x) * 4] == 255));
         let (r, _) = m.commande(&json!({"cmd": "eclairage", "mode": "nimporte"}).to_string());
         assert_eq!(r["ok"], false);
+    }
+
+    /// Écrit un fichier au format « coins » du protocole 2 ; rend le chemin et les décalages
+    fn ecrire_coins(nom: &str, pos: &[V3], coins: &[u32], tri_coins: &[[u32; 3]], tri_faces: &[u32], mat_faces: &[u32]) -> (PathBuf, Value) {
+        let p = tmp(nom);
+        let mut b = vec![];
+        for v in pos {
+            for x in v {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        let mut dec = serde_json::Map::new();
+        let mut u32s = |b: &mut Vec<u8>, nom: &str, xs: &[u32]| {
+            dec.insert(nom.into(), json!(b.len()));
+            for x in xs {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+        };
+        u32s(&mut b, "decalage_coins", coins);
+        u32s(&mut b, "decalage_tri_coins", &tri_coins.iter().flatten().copied().collect::<Vec<_>>());
+        u32s(&mut b, "decalage_tri_faces", tri_faces);
+        if !mat_faces.is_empty() {
+            u32s(&mut b, "decalage_materiaux_faces", mat_faces);
+        }
+        std::fs::write(&p, b).unwrap();
+        (p, Value::Object(dec))
+    }
+
+    #[test]
+    fn maillage_par_coins() {
+        // Un quadrilatère (coins 0..4) coupé selon 1-3 par Blender, puis un triangle (coins 4..7)
+        let pos = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0]];
+        let coins = [0, 1, 2, 3, 1, 4, 2];
+        let tri_coins = [[0, 1, 3], [1, 2, 3], [4, 5, 6]];
+        let o = Objet::depuis_coins(pos.to_vec(), &coins, &tri_coins, &[0, 0, 1], &[2, 5], IDENTITE, vec![]).unwrap();
+        assert_eq!(o.tris, vec![[0, 1, 3], [1, 2, 3], [1, 4, 2]]);
+        // Diagonale 1-3 (coins 1 et 3) : pas une arête réelle ; les côtés du triangle le sont tous
+        assert_eq!(o.aretes, vec![0b101, 0b011, 0b111]);
+        assert_eq!(o.mat, vec![2, 2, 5]);
+        // Par le protocole, avec un coin hors limites écarté
+        let (path, mut dec) = ecrire_coins("coins.bin", &pos, &coins, &[[0, 1, 3], [1, 2, 3], [4, 5, 99]], &[0, 0, 1], &[]);
+        dec["cmd"] = json!("objet");
+        dec["id"] = json!("q");
+        dec["fichier"] = json!(path.to_string_lossy());
+        dec["sommets"] = json!(5);
+        dec["triangles"] = json!(3);
+        dec["coins"] = json!(7);
+        dec["faces"] = json!(2);
+        dec["version"] = json!(42);
+        let mut m = Moteur::default();
+        let (r, _) = m.commande(&dec.to_string());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["triangles"], 2);
+        assert_eq!(r["version"], 42);
+    }
+
+    #[test]
+    fn etat_des_objets_avec_l_image() {
+        // La matrice et la visibilité viennent avec la demande d'image : l'image dit quelles
+        // versions de géométrie elle montre
+        let path = ecrire("etat.bin", &[[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], &[[0, 1, 2], [0, 2, 3]]);
+        let mut m = Moteur::default();
+        for (id, v) in [("a", 3), ("b", 7)] {
+            let r = m.commande(&json!({"cmd": "objet", "id": id, "fichier": path.to_string_lossy(), "sommets": 4, "triangles": 2, "version": v}).to_string()).0;
+            assert_eq!(r["ok"], true);
+        }
+        let _ = std::fs::remove_file(&path);
+        let p = flat(&perspective(1.0, 1.0, 0.1, 10.0));
+        let vue = flat(&translation([0.0, 0.0, -5.0]));
+        let loin = flat(&translation([0.0, 0.0, -2.0]));
+        let r = m.commande(&json!({"cmd": "image", "vue": vue, "projection": p, "largeur": 16, "hauteur": 16, "objets": {"a": {"matrice": loin}, "b": {"visible": false}, "inconnu": {}}}).to_string()).0;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["versions"], json!({"a": 3}));
+        assert_eq!(m.objets["a"].matrice[2][3], -2.0);
+        // Sans « objets » : tous les visibles
+        let r = m.commande(&json!({"cmd": "image"}).to_string()).0;
+        assert_eq!(r["versions"], json!({"a": 3, "b": 7}));
+        // Trois cases, tour à tour ; le nombre de cases est dans l'en-tête
+        assert_eq!(r["case"], 2);
+        let f = std::fs::File::open(r["fichier"].as_str().unwrap()).unwrap();
+        let map = unsafe { Mmap::map(&f) }.unwrap();
+        assert_eq!(u32::from_le_bytes(map[12..16].try_into().unwrap()), CASES as u32);
+        let r = m.commande(&json!({"cmd": "image"}).to_string()).0;
+        assert_eq!(r["case"], 0);
+        // Une image annulée ne prend pas de numéro
+        let (r, _) = m.commande_valeur(&json!({"cmd": "image"}), &|| true);
+        assert_eq!(r["annule"], true);
+        assert_eq!(m.numero, 3);
+    }
+
+    /// Entrée lue depuis un canal : le test écrit les lignes quand il veut
+    struct Canal(std::sync::mpsc::Receiver<String>, Vec<u8>);
+    impl std::io::Read for Canal {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1.is_empty() {
+                match self.0.recv() {
+                    Ok(l) => self.1 = l.into_bytes(),
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = buf.len().min(self.1.len());
+            buf[..n].copy_from_slice(&self.1[..n]);
+            self.1.drain(..n);
+            Ok(n)
+        }
+    }
+    /// Sortie vers un canal, une réponse par ligne
+    struct Sortant(std::sync::mpsc::Sender<Value>, Vec<u8>);
+    impl Write for Sortant {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.1.extend_from_slice(b);
+            while let Some(i) = self.1.iter().position(|&c| c == b'\n') {
+                let l: Vec<u8> = self.1.drain(..=i).collect();
+                let _ = self.0.send(serde_json::from_slice(&l).unwrap());
+            }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn serveur_annule_et_charge_en_arriere_plan() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (tx, rx) = channel::<String>();
+        let (otx, orx) = channel::<Value>();
+        let fil = std::thread::spawn(move || servir_fils(std::io::BufReader::new(Canal(rx, vec![])), Sortant(otx, vec![])).unwrap());
+        let envoyer = |v: Value| tx.send(v.to_string() + "\n").unwrap();
+        let recevoir = || orx.recv_timeout(Duration::from_secs(20)).expect("réponse du moteur");
+        // Un gros maillage : sa lecture ne bloque pas les commandes suivantes
+        let n = 300usize;
+        let pos: Vec<V3> = (0..n * n).map(|i| [(i % n) as f32 / n as f32 - 0.5, (i / n) as f32 / n as f32 - 0.5, 0.0]).collect();
+        let mut tris = vec![];
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let i = (y * n + x) as u32;
+                tris.push([i, i + 1, i + n as u32]);
+                tris.push([i + 1, i + n as u32 + 1, i + n as u32]);
+            }
+        }
+        let path = ecrire("serveur.bin", &pos, &tris);
+        envoyer(json!({"cmd": "objet", "n": 1, "id": "g", "fichier": path.to_string_lossy(), "sommets": pos.len(), "triangles": tris.len(), "version": 1}));
+        envoyer(json!({"cmd": "bonjour", "n": 2}));
+        let r = recevoir();
+        assert_eq!(r["n"], 2, "« bonjour » répond pendant la lecture du maillage : {r}");
+        let r = recevoir();
+        assert_eq!((r["n"].clone(), r["ok"].clone()), (json!(1), json!(true)), "{r}");
+        let _ = std::fs::remove_file(&path);
+        // Dix demandes d'image pour la même vue d'un coup : seule la dernière est rendue sûrement
+        let p = flat(&perspective(1.0, 1.0, 0.1, 10.0));
+        for k in 0..10 {
+            envoyer(json!({"cmd": "image", "n": 10 + k, "flux": "vue1", "annulable": true, "vue": flat(&translation([0.0, 0.0, -2.0 - k as f32 * 0.01])), "projection": p, "largeur": 64, "hauteur": 64}));
+        }
+        // Une autre vue n'est pas annulée par la première
+        envoyer(json!({"cmd": "image", "n": 30, "flux": "vue2", "vue": flat(&translation([0.0, 0.0, -2.0])), "projection": p, "largeur": 32, "hauteur": 32}));
+        let mut rendues = vec![];
+        let mut annulees = 0;
+        for _ in 0..11 {
+            let r = recevoir();
+            assert_eq!(r["ok"], true, "{r}");
+            if r["annule"] == true {
+                annulees += 1;
+            } else {
+                rendues.push(r["n"].as_u64().unwrap());
+                assert_eq!(r["versions"]["g"], 1);
+            }
+        }
+        assert!(rendues.contains(&19) && rendues.contains(&30), "{rendues:?}");
+        assert_eq!(annulees + rendues.len(), 11);
+        // Un objet remplacé avant la fin de sa lecture : seule la dernière version entre
+        let path = ecrire("serveur2.bin", &pos, &tris);
+        envoyer(json!({"cmd": "objet", "n": 40, "id": "g", "fichier": path.to_string_lossy(), "sommets": pos.len(), "triangles": tris.len(), "version": 2}));
+        envoyer(json!({"cmd": "objet", "n": 41, "id": "g", "fichier": path.to_string_lossy(), "sommets": pos.len(), "triangles": tris.len(), "version": 3}));
+        let mut vus = HashMap::new();
+        for _ in 0..2 {
+            let r = recevoir();
+            vus.insert(r["n"].as_u64().unwrap(), r);
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(vus[&41]["ok"], true);
+        assert!(vus[&40]["ok"] == false && vus[&40]["remplace"] == true || vus[&40]["ok"] == true, "{:?}", vus[&40]);
+        envoyer(json!({"cmd": "image", "n": 50, "flux": "vue1"}));
+        assert_eq!(recevoir()["versions"]["g"], 3);
+        envoyer(json!({"cmd": "quitter"}));
+        assert_eq!(recevoir()["cmd"], "quitter");
+        drop(tx);
+        fil.join().unwrap();
     }
 }
