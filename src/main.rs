@@ -19,6 +19,7 @@ mod story;
 mod story_ui;
 mod fountain;
 mod sculpt;
+mod sculpt_hd;
 mod multires;
 mod matchmove;
 mod nla;
@@ -146,6 +147,12 @@ fn main() -> eframe::Result {
             Ok(r) => println!("\n{}", r.texte()),
             Err(e) => eprintln!("{e}"),
         }
+        return Ok(());
+    }
+    // `aryadne --banc-sculpt 5,20` : mesure le cœur de sculpture haute densité dans le terminal
+    if let Some(i) = std::env::args().position(|a| a == "--banc-sculpt") {
+        let m: Vec<f64> = std::env::args().nth(i + 1).unwrap_or_else(|| "1".into()).split(',').filter_map(|x| x.parse().ok()).collect();
+        sculpt_hd::banc(&m);
         return Ok(());
     }
     // `aryadne --moteur` : moteur de rendu piloté par un autre programme (add-on Blender), sans interface
