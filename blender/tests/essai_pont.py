@@ -44,19 +44,52 @@ sc = bpy.context.scene
 for o in list(bpy.data.objects):
     bpy.data.objects.remove(o)
 
-# Une sphère UV (elle a des UV), deux matériaux, un modificateur
-seg = max(8, int((args.sommets / 2) ** 0.5 * 1.41))
-anneaux = max(4, args.sommets // seg)
+# Une sphère en quadrilatères construite avec numpy (rapide même à plusieurs millions de sommets),
+# avec des UV et deux matériaux, et un modificateur
+def sphere(nom, n):
+    lon = max(8, int((2 * n) ** 0.5))
+    lat = max(4, n // lon)
+    th = np.pi * np.arange(1, lat) / lat
+    ph = 2 * np.pi * np.arange(lon) / lon
+    T, F = np.meshgrid(th, ph, indexing="ij")
+    P = np.concatenate([[[0, 0, 1]], np.stack([np.sin(T) * np.cos(F), np.sin(T) * np.sin(F), np.cos(T)], -1).reshape(-1, 3), [[0, 0, -1]]]).astype(np.float32)
+    sud = len(P) - 1
+    idx = lambda i, j: 1 + (i - 1) * lon + (j % lon)  # noqa: E731
+    j = np.arange(lon)
+    I, J = np.meshgrid(np.arange(1, lat - 1), j, indexing="ij")
+    quads = np.stack([idx(I, J), idx(I, J + 1), idx(I + 1, J + 1), idx(I + 1, J)], -1).reshape(-1, 4)
+    coins = np.concatenate([np.stack([np.zeros(lon, np.int64), idx(1, j + 1), idx(1, j)], -1).ravel(), quads.ravel(), np.stack([idx(lat - 1, j), idx(lat - 1, j + 1), np.full(lon, sud)], -1).ravel()]).astype(np.int32)
+    tailles = np.concatenate([np.full(lon, 3), np.full(len(quads), 4), np.full(lon, 3)]).astype(np.int32)
+    debuts = np.concatenate([[0], np.cumsum(tailles)[:-1]]).astype(np.int32)
+    me = bpy.data.meshes.new(nom)
+    me.vertices.add(len(P))
+    me.loops.add(len(coins))
+    me.polygons.add(len(tailles))
+    me.vertices.foreach_set("co", P.ravel())
+    me.loops.foreach_set("vertex_index", coins)
+    me.polygons.foreach_set("loop_start", debuts)
+    me.update(calc_edges=True)
+    uvl = me.uv_layers.new(name="UVMap")
+    q = P[coins]
+    u = (np.arctan2(q[:, 1], q[:, 0]) / (2 * np.pi) + 0.5).astype(np.float32)
+    v = (np.arccos(np.clip(q[:, 2], -1, 1)) / np.pi).astype(np.float32)
+    uvl.data.foreach_set("uv", np.stack([u, v], -1).ravel())
+    o = bpy.data.objects.new(nom, me)
+    sc.collection.objects.link(o)
+    bpy.context.view_layer.objects.active = o
+    o.select_set(True)
+    return o
+
+
 t = O.chrono()
-bpy.ops.mesh.primitive_uv_sphere_add(segments=seg, ring_count=anneaux, radius=1.0)
-obj = bpy.context.active_object
-obj.name = "Tête"
+obj = sphere("Tête", args.sommets)
 me = obj.data
 for nom in ("Peau", "Yeux"):
     me.materials.append(bpy.data.materials.new(nom))
 nf = len(me.polygons)
 mi = (np.arange(nf) % 3 == 0).astype(np.int32)
-me.attributes["material_index"].data.foreach_set("value", mi) if me.attributes.get("material_index") else me.polygons.foreach_set("material_index", mi)
+me.attributes.new("material_index", "INT", "FACE") if me.attributes.get("material_index") is None else None
+me.attributes["material_index"].data.foreach_set("value", mi)
 mod = obj.modifiers.new("Lisse", "SUBSURF")
 mod.levels = 0
 me.update()
@@ -162,14 +195,17 @@ try:
     verifier("deux_renvois", ok and pont.DERNIER.get("renvois") == 2 and np.abs(positions() - p_avant).max() > 1e-4)
 
     # ---------- mode édition ----------
-    bpy.context.view_layer.objects.active = obj
-    p_avant = positions()
-    bpy.ops.object.mode_set(mode="EDIT")
-    envoyer("dessiner 0 1 0 0.3 1; renvoyer")
-    ok = pomper()
-    mode = obj.mode
-    bpy.ops.object.mode_set(mode="OBJECT")
-    verifier("renvoi_en_mode_edition", ok and mode == "EDIT" and np.abs(positions() - p_avant).max() > 0.01, mode_apres=mode)
+    # Au-delà d'un million et demi de sommets, le mode édition de Blender (BMesh) ne tient pas
+    # dans 7 Go de mémoire (c'est la raison du pont) : on ne l'essaie qu'en dessous
+    if nv <= 1_500_000:
+        bpy.context.view_layer.objects.active = obj
+        p_avant = positions()
+        bpy.ops.object.mode_set(mode="EDIT")
+        envoyer("dessiner 0 1 0 0.3 1; renvoyer")
+        ok = pomper()
+        mode = obj.mode
+        bpy.ops.object.mode_set(mode="OBJECT")
+        verifier("renvoi_en_mode_edition", ok and mode == "EDIT" and np.abs(positions() - p_avant).max() > 0.01, mode_apres=mode)
 
     # ---------- fermé sans renvoi ----------
     p_avant = positions()

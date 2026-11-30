@@ -161,6 +161,9 @@ pub struct Bloc {
     /// Triangles, en indices dans `sommets`
     pub tris: Vec<[u16; 3]>,
     pub boite: Boite,
+    /// Cône des normales des triangles : axe et cosinus du demi-angle (pour ne pas dessiner un bloc
+    /// tout entier tourné vers l'arrière)
+    pub cone: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -185,6 +188,8 @@ pub struct Maillage {
     /// Masque par sommet (0 libre, 255 figé) ; vide tant qu'on n'a pas peint
     pub masque: Vec<u8>,
     pub triangles: usize,
+    /// Chaque arête a deux faces : une surface fermée, dont on ne voit jamais l'arrière
+    pub ferme: bool,
 }
 
 fn morton10(x: u32) -> u32 {
@@ -266,7 +271,7 @@ impl Maillage {
                 for &v in &s {
                     boite.point(pos[v as usize]);
                 }
-                Bloc { sommets: s, propres: 0, tris, boite }
+                Bloc { sommets: s, propres: 0, tris, boite, cone: [0.0, 0.0, 1.0, -1.0] }
             })
             .collect();
         drop(cles);
@@ -294,7 +299,7 @@ impl Maillage {
                 }
             });
         }
-        let (debut_voisins, voisins) = voisins_csr(nv, faces);
+        let (debut_voisins, voisins, ferme) = voisins_csr(nv, faces);
         let arete_max = blocs
             .par_iter()
             .map(|b| {
@@ -307,7 +312,9 @@ impl Maillage {
             })
             .reduce(|| 0.0, f32::max)
             .sqrt();
-        let mut m = Maillage { pos, nrm: vec![], debut_voisins, voisins, blocs, noeuds: vec![], arete_max, masque: vec![], triangles };
+        let mut m = Maillage { pos, nrm: vec![], debut_voisins, voisins, blocs, noeuds: vec![], arete_max, masque: vec![], triangles, ferme };
+        let tous: Vec<u32> = (0..m.blocs.len() as u32).collect();
+        m.cones(&tous);
         m.noeuds.reserve(m.blocs.len() * 2);
         if !m.blocs.is_empty() {
             let n = m.blocs.len() as u32;
@@ -507,6 +514,38 @@ impl Maillage {
         blocs
     }
 
+    fn cones(&mut self, blocs: &[u32]) {
+        let pos = &self.pos;
+        let res: Vec<(u32, [f32; 4])> = blocs.par_iter().map(|&bi| (bi, cone_du_bloc(pos, &self.blocs[bi as usize]))).collect();
+        for (b, c) in res {
+            self.blocs[b as usize].cone = c;
+        }
+    }
+
+    /// Le bloc est-il entièrement tourné vers l'arrière, vu de `oeil` ? Seulement pour une surface
+    /// fermée : une surface ouverte se voit des deux côtés.
+    pub fn bloc_de_dos(&self, b: usize, oeil: V3) -> bool {
+        if !self.ferme {
+            return false;
+        }
+        let bl = &self.blocs[b];
+        let c = bl.cone;
+        if c[3] <= 0.0 {
+            return false;
+        }
+        let centre = bl.boite.centre();
+        let r = len2(sub(bl.boite.max, bl.boite.min)).sqrt() * 0.5;
+        let v = sub(centre, oeil);
+        let d = len2(v).sqrt();
+        if d <= r {
+            return false;
+        }
+        // Le triangle le moins tourné du bloc fait un angle θ + α avec la direction de vue
+        let theta = (dot([c[0], c[1], c[2]], v) / d).clamp(-1.0, 1.0).acos();
+        let alpha = c[3].clamp(-1.0, 1.0).acos();
+        theta + alpha < std::f32::consts::FRAC_PI_2 && (theta + alpha).cos() > r / d
+    }
+
     /// Refait les boîtes des blocs donnés (et l'arbre), et la plus longue arête
     fn apres_deplacement(&mut self, blocs: &[u32]) {
         let pos = &self.pos;
@@ -530,6 +569,7 @@ impl Maillage {
             self.blocs[bi as usize].boite = bx;
             self.arete_max = self.arete_max.max(m.sqrt());
         }
+        self.cones(blocs);
         self.reajuster();
     }
 
@@ -836,8 +876,30 @@ impl Maillage {
     }
 }
 
-/// Voisins de chaque sommet par les arêtes des polygones, en CSR, sans doublons
-fn voisins_csr(nv: usize, f: &Faces) -> (Vec<u32>, Vec<u32>) {
+/// Cône des normales d'un bloc : (axe, cosinus du demi-angle) ; demi-angle de 180° s'il est vide
+fn cone_du_bloc(pos: &[V3], b: &Bloc) -> [f32; 4] {
+    let n: Vec<V3> = b.tris.iter().map(|t| {
+        let p = t.map(|i| pos[b.sommets[i as usize] as usize]);
+        cross(sub(p[1], p[0]), sub(p[2], p[0]))
+    }).collect();
+    let s = n.iter().fold([0.0f32; 3], |a, &x| add(a, x));
+    if len2(s) < 1e-30 {
+        return [0.0, 0.0, 1.0, -1.0];
+    }
+    let a = norm(s);
+    let mut c = 1.0f32;
+    for x in &n {
+        if len2(*x) > 1e-30 {
+            c = c.min(dot(a, norm(*x)));
+        }
+    }
+    // Une marge pour l'arrondi des normales
+    [a[0], a[1], a[2], c - 1e-3]
+}
+
+/// Voisins de chaque sommet par les arêtes des polygones, en CSR, sans doublons ; et si chaque
+/// arête a exactement deux faces (surface fermée)
+fn voisins_csr(nv: usize, f: &Faces) -> (Vec<u32>, Vec<u32>, bool) {
     let nf = f.debuts.len().saturating_sub(1);
     let arete = |c: usize, fi: usize| -> (u32, u32) {
         let (a, b) = (f.debuts[fi] as usize, f.debuts[fi + 1] as usize);
@@ -891,14 +953,28 @@ fn voisins_csr(nv: usize, f: &Faces) -> (Vec<u32>, Vec<u32>) {
     drop(cur);
     // Chaque rangée triée et sans doublons, puis compactage
     let mut tailles = vec![0u32; nv];
+    let bord = std::sync::atomic::AtomicBool::new(false);
     {
         let ptr = Ptr(tout.as_mut_ptr());
         let debut = &debut;
+        let bord = &bord;
         tailles.par_iter_mut().enumerate().for_each(|(v, t)| {
             let (a, b) = (debut[v] as usize, debut[v + 1] as usize);
             // Chaque rangée n'est touchée que par son sommet
             let row = unsafe { std::slice::from_raw_parts_mut(ptr.at(a), b - a) };
             row.sort_unstable();
+            // Une arête vue par une seule face : bord ; par plus de deux : surface non manifold
+            let mut i = 0;
+            while i < row.len() {
+                let mut j = i + 1;
+                while j < row.len() && row[j] == row[i] {
+                    j += 1;
+                }
+                if j - i != 2 {
+                    bord.store(true, Ordering::Relaxed);
+                }
+                i = j;
+            }
             let mut k = 0;
             for i in 0..row.len() {
                 if i == 0 || row[i] != row[k - 1] {
@@ -922,7 +998,7 @@ fn voisins_csr(nv: usize, f: &Faces) -> (Vec<u32>, Vec<u32>) {
     nd.push(w as u32);
     tout.truncate(w);
     tout.shrink_to_fit();
-    (nd, tout)
+    (nd, tout, !bord.load(Ordering::Relaxed) && nv > 0)
 }
 
 /// Rayon contre triangle (les deux faces) : t
@@ -1305,6 +1381,33 @@ mod tests {
         let p = m.pos[v];
         m.toucher(&mut t, c, &reg);
         assert_eq!(m.pos[v], p);
+    }
+
+    #[test]
+    fn blocs_de_dos() {
+        let m = sphere_maillage(400_000);
+        assert!(m.ferme);
+        // Vu de loin sur +X : les blocs du côté -X sont de dos, aucun du côté +X
+        let oeil = [20.0, 0.0, 0.0];
+        let dos: Vec<usize> = (0..m.blocs.len()).filter(|&b| m.bloc_de_dos(b, oeil)).collect();
+        assert!(dos.len() > m.blocs.len() / 8, "{} / {}", dos.len(), m.blocs.len());
+        for &b in &dos {
+            // Aucun triangle d'un bloc de dos ne regarde l'œil
+            let bl = &m.blocs[b];
+            for t in &bl.tris {
+                let p = t.map(|i| m.pos[bl.sommets[i as usize] as usize]);
+                let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+                assert!(dot(n, sub(p[0], oeil)) >= -1e-9);
+            }
+        }
+        // Une surface ouverte n'a pas de dos
+        let (pos, coins, debuts) = sphere(20, 40);
+        let n = debuts.len() - 2;
+        let f = Faces { coins: &coins[..debuts[n] as usize], debuts: &debuts[..n + 1] };
+        let t = eventail(&f);
+        let o = Maillage::new(pos, &f, t.len() / 3, &|i| [t[3 * i], t[3 * i + 1], t[3 * i + 2]]);
+        assert!(!o.ferme);
+        assert!((0..o.blocs.len()).all(|b| !o.bloc_de_dos(b, oeil)));
     }
 
     #[test]

@@ -780,6 +780,21 @@ impl PontApp {
         let vers_image = |p: Pos2| pos2((p.x - rect.left()) * ppp, (p.y - rect.top()) * ppp);
         let (mods, molette, primaire) = ui.input(|i| (i.modifiers, i.smooth_scroll_delta.y, i.pointer.primary_down()));
         let souris = ui.input(|i| i.pointer.hover_pos());
+        // Le pinceau : un trait commence sur la surface ; ailleurs, le glisser tourne la vue
+        if resp.drag_started_by(egui::PointerButton::Primary) && !mods.alt {
+            if let Some(m) = ui.input(|i| i.pointer.press_origin()) {
+                let at = vers_image(m);
+                let (o, d) = self.cam.rayon(at.x / tv.x, at.y / tv.y, tv.x / tv.y);
+                if let Some((_, p)) = self.mesh.lancer(o, d) {
+                    let px = self.cam.pixel(p, tv.y);
+                    let saisie = (self.pinceau == Pinceau::Brosse(Brush::Grab) && !mods.shift).then_some((p, at, px));
+                    self.trait_ = Some(TraitUi { t: Trait::default(), dernier: at, saisie, rayon: self.rayon_px * px, cumul: None });
+                    if saisie.is_none() {
+                        self.touche(at, tv, mods.command, mods.shift);
+                    }
+                }
+            }
+        }
         // Caméra : bouton du milieu ou droit pour tourner, Maj pour glisser, molette pour approcher
         // Le bouton gauche tourne aussi la vue quand le trait n'a pas commencé sur la surface
         let tourner = resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) || (resp.dragged_by(egui::PointerButton::Primary) && self.trait_.is_none());
@@ -796,21 +811,6 @@ impl PontApp {
         }
         if resp.hovered() && molette != 0.0 {
             self.cam.dist *= (-molette * 0.0015).exp();
-        }
-        // Le pinceau : un trait commence sur la surface ; ailleurs, le glisser tourne la vue
-        if resp.drag_started_by(egui::PointerButton::Primary) && !mods.alt {
-            if let Some(m) = ui.input(|i| i.pointer.press_origin()) {
-                let at = vers_image(m);
-                let (o, d) = self.cam.rayon(at.x / tv.x, at.y / tv.y, tv.x / tv.y);
-                if let Some((_, p)) = self.mesh.lancer(o, d) {
-                    let px = self.cam.pixel(p, tv.y);
-                    let saisie = (self.pinceau == Pinceau::Brosse(Brush::Grab) && !mods.shift).then_some((p, at, px));
-                    self.trait_ = Some(TraitUi { t: Trait::default(), dernier: at, saisie, rayon: self.rayon_px * px, cumul: None });
-                    if saisie.is_none() {
-                        self.touche(at, tv, mods.command, mods.shift);
-                    }
-                }
-            }
         }
         if self.trait_.is_some() && primaire {
             if let Some(m) = souris {
@@ -883,8 +883,10 @@ impl PontApp {
                     [x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1)]
                 })
             };
-            // Blocs visibles (et, pour une découpe, ceux qui la touchent)
+            // Blocs visibles (et, pour une découpe, ceux qui la touchent), sans ceux qui sont de dos
+            let oeil = self.cam.oeil();
             let blocs: Vec<u32> = (0..self.mesh.blocs.len() as u32)
+                .filter(|&b| !self.mesh.bloc_de_dos(b as usize, oeil))
                 .filter(|&b| match rect_ecran(&vp, &self.mesh.blocs[b as usize].boite, tv.x, tv.y) {
                     None => false,
                     Some(None) => true,
