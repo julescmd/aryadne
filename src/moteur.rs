@@ -313,8 +313,12 @@ impl Sortie {
     pub fn decalage(cap: usize, k: usize) -> usize {
         ENTETE + k * cap * 12
     }
-    fn creer(cap: usize, seq: u32) -> Result<Sortie, String> {
-        let chemin = std::env::temp_dir().join(format!("aryadne-moteur-{}-{seq}.img", std::process::id()));
+    fn creer(cap: usize, _seq: u32) -> Result<Sortie, String> {
+        // Un numéro unique dans tout le processus : deux moteurs (les tests en parallèle) ne
+        // partagent jamais un fichier, ce que Windows refuse quand il est déjà projeté
+        static PROCHAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = PROCHAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let chemin = std::env::temp_dir().join(format!("aryadne-moteur-{}-{n}.img", std::process::id()));
         let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&chemin).map_err(|e| e.to_string())?;
         f.set_len((ENTETE + CASES * cap * 12) as u64).map_err(|e| e.to_string())?;
         let mut map = unsafe { MmapMut::map_mut(&f) }.map_err(|e| e.to_string())?;
