@@ -4408,5 +4408,14 @@
   "Taille du texte": "Size",
   "autre(s)": "more",
   "terminé": "done",
-  "commenter": "comment"
+  "commenter": "comment",
+  "cadrer   F": "frame   F",
+  "effacer le masque": "clear mask",
+  "la sculpture demande l'affichage sur carte (wgpu)": "sculpting needs GPU display (wgpu)",
+  "masque (Ctrl pour effacer)": "mask (Ctrl to erase)",
+  "rayon du pinceau   [ et ]": "brush radius   [ and ]",
+  "renvoyer à Blender   Ctrl+S": "send back to Blender   Ctrl+S",
+  "renvoyer à Blender   Ctrl+S (des changements attendent)": "send back to Blender   Ctrl+S (changes waiting)",
+  "renvoyé à Blender": "sent back to Blender",
+  "triangles": "triangles"
 }

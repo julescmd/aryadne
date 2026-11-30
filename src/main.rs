@@ -20,6 +20,7 @@ mod story_ui;
 mod fountain;
 mod sculpt;
 mod sculpt_hd;
+mod pont;
 mod multires;
 mod matchmove;
 mod nla;
@@ -154,6 +155,10 @@ fn main() -> eframe::Result {
         let m: Vec<f64> = std::env::args().nth(i + 1).unwrap_or_else(|| "1".into()).split(',').filter_map(|x| x.parse().ok()).collect();
         sculpt_hd::banc(&m);
         return Ok(());
+    }
+    // `aryadne --pont <fichier>` : fenêtre de sculpture seule, ouverte par l'add-on Blender
+    if std::env::args().any(|a| a == "--pont") {
+        return pont::run();
     }
     // `aryadne --moteur` : moteur de rendu piloté par un autre programme (add-on Blender), sans interface
     if std::env::args().any(|a| a == "--moteur") {

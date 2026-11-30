@@ -980,12 +980,6 @@ pub struct Trait {
     saisis: Option<(Vec<(u32, V3, f32, f32)>, Vec<u32>)>,
 }
 
-impl Trait {
-    pub fn blocs(&self) -> usize {
-        self.origines.len().max(self.masques.len())
-    }
-}
-
 /// Ce qu'il faut pour annuler un trait (et le rétablir)
 pub struct Etape {
     pos: Vec<(u32, Vec<V3>)>,
@@ -1084,6 +1078,7 @@ pub fn eventail(f: &Faces) -> Vec<u32> {
 }
 
 /// Construit le maillage d'une sphère d'essai d'environ `tris` triangles
+#[cfg(test)]
 pub fn sphere_maillage(tris: usize) -> Maillage {
     let lat = ((tris as f64 / 4.0).sqrt().max(3.0)) as usize;
     let lon = 2 * lat;
