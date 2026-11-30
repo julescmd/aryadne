@@ -224,6 +224,22 @@ try:
     ok = pomper()
     verifier("objet_supprime", ok and any("n'existe plus" in t for _, t in pont.MESSAGES[n_msg:]), messages=[t for _, t in pont.MESSAGES[n_msg:]])
 
+    # ---------- clés de forme : la forme de base suit ----------
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=4)
+    ico = bpy.context.active_object
+    ico.name = "Avec clés"
+    ico.shape_key_add(name="Basis")
+    k = ico.shape_key_add(name="Sourire")
+    k.value = 0.0
+    base0 = np.empty(len(ico.data.vertices) * 3, np.float32)
+    ico.data.shape_keys.reference_key.data.foreach_get("co", base0)
+    envoyer("dessiner 1 0 0 0.5 1; renvoyer", ico)
+    pomper()
+    ico = bpy.data.objects["Avec clés"]
+    base1 = np.empty_like(base0)
+    ico.data.shape_keys.reference_key.data.foreach_get("co", base1)
+    verifier("cle_de_forme_de_base", np.abs(base1 - base0).max() > 0.01 and np.allclose(positions(ico).ravel(), base1))
+
     # ---------- déjà ouvert ----------
     envoyer("dessiner 1 0 0 0.1 0.1; renvoyer")
     r2 = envoyer("dessiner 1 0 0 0.1 0.1; renvoyer")

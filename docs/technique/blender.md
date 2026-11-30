@@ -246,3 +246,135 @@ python blender/tests/essai_client.py target/release/aryadne
 `--seulement contour,profondeur` ne fait que les cas cités. `ARYADNE_JOURNAL=1` allume le journal de débogage.
 
 Le zip se construit avec `blender --command extension build` dans `blender/aryadne_blender`, ou par la CI (simple zip du dossier).
+
+# Pont de sculpture
+
+Blender convertit tout le maillage en BMesh en mode Édition, et le mode Sculpture garde plusieurs copies par sommet : à quelques dizaines de millions de points, ça ne tient plus. Un add-on ne peut pas changer ça. Le pont fait comme GoZ : l'objet part dans une fenêtre de sculpture d'Aryadne faite pour le très haut poly, et ses positions reviennent.
+
+Trois morceaux :
+
+- **Le cœur** : `src/sculpt_hd.rs`. Maillage compact, blocs, arbre, pinceaux, annuler.
+- **La fenêtre** : `src/pont.rs`, lancée par `aryadne --pont <description.json>`. Elle n'ouvre rien d'autre d'Aryadne.
+- **L'add-on** : `blender/aryadne_blender/pont.py`, l'opérateur `aryadne.pont_envoyer`, l'icône de l'en-tête de la vue 3D et le panneau « Pont de sculpture ».
+
+## Le cœur
+
+- **Positions** `f32 × 3` à plat, dans l'ordre de Blender. Jamais réordonnées : le retour est une simple copie.
+- **Normales** en octaèdre, deux `i16` (4 octets, erreur sous 0,01°).
+- **Voisins** de chaque sommet par les arêtes des polygones, en CSR : un tableau de débuts, un tableau de voisins. Construits une fois, en parallèle.
+- **Blocs** : les triangles sont rangés par code de Morton de leur centre, puis coupés en blocs de 4 096. Chaque bloc garde ses sommets (numéros globaux) et ses triangles en indices locaux `u16`. Un sommet a un seul bloc propriétaire : ses sommets propres sont rangés en premier. C'est aussi ce que reçoit la carte graphique.
+- **Arbre** de boîtes au-dessus des blocs. La requête du pinceau et le rayon de la souris ne visitent que les blocs touchés.
+- **Une touche** : les blocs dont la boîte touche la sphère, les sommets propres dans la sphère, les déplacements calculés en parallèle sur le maillage intact, puis posés. Ensuite, seulement pour la zone : boîtes des blocs touchés (et des nœuds au-dessus), normales des sommets de la zone grossie de la plus longue arête (tous leurs triangles sont dans des blocs qui touchent la zone), cônes des normales.
+- **Pinceaux** : Dessiner, Argile, Gonfler, Lisser, Saisir, Aplatir, Pincer, Masque, avec symétrie sur X. Le masque (un octet par sommet) n'existe qu'une fois peint.
+- **Annuler** : pendant un trait, les positions d'origine des sommets propres de chaque bloc touché, la zone de chaque touche et les blocs refaits. Annuler échange ces positions avec celles du maillage : rétablir est le même échange. Plafond de 1 Go pour toute la pile.
+
+Le Lisser lit les voisins CSR. Les normales viennent des triangles des blocs, pas des voisins : pas besoin de liste face par sommet.
+
+## L'affichage
+
+- Un tampon de sommets par bloc sur la carte (20 octets : position, normale en octaèdre `snorm16 × 2`, masque), rangés dans des pages de 64 Mo. Les indices `u16` sont envoyés une fois.
+- Pendant un trait, seuls les blocs touchés repartent vers la carte.
+- Tant que la vue ne bouge pas, seul le rectangle de l'écran touché est effacé et redessiné (découpe), avec les blocs qui le recouvrent.
+- Les blocs hors de la vue ne sont pas dessinés. Sur une surface fermée (chaque arête a deux faces), les blocs entièrement tournés vers l'arrière non plus (cône des normales).
+- Le point sous la souris : un rayon par l'arbre, sur le processeur.
+
+## Le format
+
+Le même que l'affichage lourd (forme de Blender), décrit par un petit fichier JSON :
+
+| Champ | Contenu |
+|---|---|
+| `nom` | nom de l'objet (titre de la fenêtre) |
+| `donnees` | le fichier binaire : positions `f32 × 3` à 0, sommet de chaque coin (`u32`), coins de chaque triangle (`u32 × 3`), face de chaque triangle (`u32`) |
+| `sommets`, `coins`, `faces`, `triangles` | les tailles |
+| `decalage_coins`, `decalage_tri_coins`, `decalage_tri_faces` | en octets |
+| `retour` | le fichier de retour |
+
+Les polygones d'origine se déduisent des triangles : les coins d'une face se suivent et une face de n coins a n - 2 triangles. Rien de plus à écrire. La fenêtre lit coins et triangles en place dans le fichier projeté, sans copie. Blender efface le fichier envoyé dès qu'Aryadne l'a lu.
+
+Aryadne écrit sur la sortie standard une ligne JSON par événement :
+
+| `pont` | Champs | Quand |
+|---|---|---|
+| `pret` | `sommets`, `triangles`, `lecture_ms`, `construction_ms`, `memoire` | maillage lu et construit |
+| `renvoi` | `retour`, `sommets`, `n`, `ecriture_ms` | « Renvoyer à Blender » |
+| `erreur` | `erreur` | fichier illisible, écriture ratée |
+| `ferme` | `renvois`, `modifie` | fenêtre fermée |
+
+Chaque renvoi écrit `retour-n.bin` (positions `f32 × 3`, rien d'autre : la topologie ne change pas), à côté puis renommé. Blender le projette en mémoire, le pose par `foreach_set` depuis numpy, puis l'efface. Pas de copie Python. Un fichier par renvoi : on n'écrit jamais sur un fichier que Blender tient encore ouvert (Windows le refuserait).
+
+`aryadne --pont fichier.json --essai "sym 1; dessiner x y z rayon force; renvoyer"` joue des touches sans fenêtre (coordonnées de l'objet). Commandes : `dessiner`, `argile`, `gonfler`, `lisser`, `aplatir`, `pincer`, `masque` (x y z rayon force), `saisir` (x y z rayon dx dy dz), `sym 0|1`, `annuler`, `retablir`, `renvoyer`.
+
+## Côté Blender
+
+- **Envoi** : le maillage de base (`obj.data`), pas évalué. En mode Édition, `update_from_editmode()` d'abord. Lecture par `foreach_get` directement dans le fichier projeté, comme l'affichage lourd.
+- **Retour** : même nombre de sommets, sinon refus. Hors du mode Objet, l'add-on repasse en mode Objet, pose les positions (attribut `position`, sinon `vertices.co` ; la clé de forme de base aussi s'il y en a), `mesh.update()`, une étape d'annulation (`ed.undo_push`), puis revient au mode d'avant.
+- **L'objet** est retrouvé par un jeton (propriété `aryadne_pont`), même renommé. Supprimé : le renvoi est ignoré avec un message.
+- **Fenêtre fermée** sans renvoi : un message, rien ne change. Plusieurs renvois dans une session, plusieurs sessions de suite : oui. Deux fenêtres sur le même objet : refusé.
+
+## Mesures du pont
+
+Machine de test : 2 cœurs, 7 Go, sans carte graphique (wgpu sur OpenGL llvmpipe, donc rendu logiciel). Version release.
+
+**Mémoire du cœur** (mesurée, sphère en quadrilatères)
+
+| Poste | Octets par sommet |
+|---|---|
+| Positions | 12 |
+| Normales | 4 |
+| Voisins (CSR) | 20 |
+| Sommets des blocs | 4,5 |
+| Triangles des blocs | 12 |
+| Arbre | 0,04 |
+| **Total** | **52,5** (26,3 par triangle) |
+
+Un maillage de triangles purs (6 voisins, 2 triangles par sommet) monte vers 72 octets par sommet. Pendant la construction, environ 60 octets par sommet de plus, rendus ensuite. Sur la carte : 22 octets par sommet et 6 par triangle.
+
+**Une touche du pinceau** (médiane, symétrie X, rayon en part du rayon de la sphère)
+
+| Triangles | Petit (0,05) | Moyen (0,15) | Grand (0,4) | Annuler un grand trait |
+|---|---|---|---|---|
+| 5 M | 2,5 ms | 6,7 ms | 30 ms | 39 ms |
+| 20 M | 4,3 ms | 18 ms | 102 ms | 110 ms |
+
+Le coût suit le nombre de sommets sous le pinceau (environ 0,2 µs par sommet sur 2 cœurs), pas la taille du maillage. Un rayon de la souris : 0,4 ms.
+
+**Fenêtre** (1280 × 780, rendu logiciel llvmpipe)
+
+| Triangles | Construction | Envoi initial à la carte | Image complète | Image pendant un trait | Blocs renvoyés par touche |
+|---|---|---|---|---|---|
+| 5 M | 0,7 s | 90 ms | 240 ms | 90 à 190 ms | 1 à 3 Mo, 1 à 2 ms |
+| 20 M | 3,4 s | 440 ms | 700 ms | 240 à 630 ms | 5 à 7 Mo, 3 à 5 ms |
+| 20 M, vue rapprochée | | | 21 ms | | 0,4 Mo |
+
+Ici, c'est le rendu logiciel qui limite l'image (environ 15 M de triangles par seconde). Sur une vraie carte graphique, 20 M de triangles se dessinent en quelques millisecondes : il reste le temps de la touche.
+
+**Aller-retour avec Blender** (bpy 5.0.1, essai `essai_pont.py`)
+
+| Sommets | Blender occupé à l'envoi | Aryadne : lecture + construction | Aryadne : écriture du retour | Blender occupé au retour |
+|---|---|---|---|---|
+| 200 000 | 8 ms | 0,1 + 0,6 s (debug) | 1 ms | 2 ms |
+| 5 M | 165 ms | 0,25 + 1,4 s | 20 ms | 12 ms (dont 10 ms de pose) |
+| 10 M (Aryadne seul) | | 0,2 + 3,6 s | 45 ms | |
+
+À 5 M de sommets, le mode Édition de Blender ne tient pas dans les 7 Go de la machine d'essai (le processus est tué). Le cœur d'Aryadne y tient en 0,26 Go. À 10 M de sommets, le processus Aryadne monte à 1,6 Go au plus fort de la lecture (pages du fichier projeté comprises), puis garde 0,5 Go pour le cœur.
+
+**Vers 100 M de sommets** (extrapolé) : 5,3 Go pour le cœur (maillage en quadrilatères), environ 11 Go au plus fort de la construction, 3,4 Go sur la carte. Envoi depuis Blender vers 3,5 s, construction vers 35 s sur 2 cœurs (beaucoup moins avec plus de cœurs : tout est parallèle), retour vers 0,5 s. Une touche ne dépend que des sommets sous le pinceau.
+
+## Ce qui reste
+
+- Pas de remaillage dynamique ni de multirésolution dans le pont : la topologie ne change pas (c'est ce qui permet de ne renvoyer que les positions).
+- Masque : il reste dans Aryadne, il ne repart pas vers Blender.
+- La fenêtre ne connaît pas les matériaux ni les UV : ombrage d'argile unique.
+- Les blocs rangés par Morton sont parfois en deux morceaux : leur cône de normales est alors large et le bloc est dessiné même de dos.
+- Une étape d'annulation dans Blender par renvoi : à 100 M de sommets, chaque étape garde une copie du maillage dans la pile d'annulation de Blender.
+
+## Essais du pont
+
+- `cargo test` : requête de l'arbre égale à la force brute (sommets dans une sphère, rayon), annuler qui restaure les positions bit à bit (et le masque), rétablir, normales de zone égales au calcul complet, boîtes à jour, pinceaux dans le bon sens, symétrie, masque, blocs de dos, mémoire par sommet, faces déduites des triangles, aller-retour par fichier, caméra.
+- `aryadne --banc-sculpt 5,20` : construction, mémoire par poste, touches de chaque taille, annuler.
+- `blender/tests/essai_pont.py` : aller-retour complet avec bpy (positions changées, reflet sur X, UV, matériaux, modificateurs et topologie intacts, fichiers effacés, Ctrl+Z et rétablir, deux renvois, mode Édition, fenêtre fermée sans renvoi, objet supprimé, clé de forme de base, deuxième fenêtre refusée).
+
+```
+python blender/tests/essai_pont.py --moteur target/release/aryadne --sommets 200000
+```

@@ -1194,7 +1194,7 @@ pub fn banc(millions: &[f64]) {
                 hits += 1;
             }
         }
-        println!("  rayon de la souris     {:>8.3} ms ({hits}/1000)", t2.elapsed().as_secs_f64());
+        println!("  rayon de la souris     {:>8.3} ms par rayon ({hits}/1000 touchent)", t2.elapsed().as_secs_f64());
         for (nom, rayon) in [("petit (0,05)", 0.05f32), ("moyen (0,15)", 0.15), ("grand (0,4)", 0.4)] {
             for (bn, b) in [("dessiner", Brush::Draw), ("lisser", Brush::Smooth), ("argile", Brush::Clay)] {
                 let reg = Reglage { pinceau: Pinceau::Brosse(b), rayon, force: 0.5, inverse: false, sym_x: true };

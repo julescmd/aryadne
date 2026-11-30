@@ -52,20 +52,30 @@ pub fn charger(desc: &Path) -> Result<Source, String> {
     if map.len() < besoin {
         return Err(format!("fichier trop court ({} octets, {besoin} attendus)", map.len()));
     }
-    let lire_u32 = |o: usize, n: usize| -> Vec<u32> { map[o..o + n * 4].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+    // Coins et triangles lus en place dans le fichier projeté (pas de copie : à 100 M de sommets,
+    // une copie coûterait plusieurs Go de plus pendant la construction)
+    let u32s = |o: usize, n: usize| -> std::borrow::Cow<'_, [u32]> {
+        let b = &map[o..o + n * 4];
+        let (pre, mid, post) = unsafe { b.align_to::<u32>() };
+        if cfg!(target_endian = "little") && pre.is_empty() && post.is_empty() {
+            std::borrow::Cow::Borrowed(mid)
+        } else {
+            std::borrow::Cow::Owned(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        }
+    };
     let pos: Vec<V3> = map[..nv * 12].chunks_exact(12).map(|c| [0, 4, 8].map(|k| f32::from_le_bytes([c[k], c[k + 1], c[k + 2], c[k + 3]]))).collect();
-    let coins = lire_u32(dc, nc);
-    let tri_coins = lire_u32(dtc, nt * 3);
-    let tri_faces = lire_u32(dtf, nt);
-    drop(map);
+    let coins = u32s(dc, nc);
+    let tri_coins = u32s(dtc, nt * 3);
     // Les faces de Blender : leurs coins se suivent, une face de n coins a n - 2 triangles qui se suivent
-    let debuts = debuts_des_faces(&tri_faces, nf, nc)?;
-    drop(tri_faces);
+    let debuts = debuts_des_faces(&u32s(dtf, nt), nf, nc)?;
     let lecture_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let t1 = Instant::now();
     let faces = hd::Faces { coins: &coins, debuts: &debuts };
     let cv = |c: u32| coins.get(c as usize).copied().unwrap_or(u32::MAX);
     let mesh = Maillage::new(pos, &faces, nt, &|i| [cv(tri_coins[3 * i]), cv(tri_coins[3 * i + 1]), cv(tri_coins[3 * i + 2])]);
+    drop(faces);
+    drop((coins, tri_coins));
+    drop(map);
     Ok(Source { mesh, nom, retour: PathBuf::from(retour), lecture_ms, construction_ms: t1.elapsed().as_secs_f64() * 1000.0 })
 }
 
