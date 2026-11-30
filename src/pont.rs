@@ -109,8 +109,12 @@ fn dire(v: Value) {
     let _ = o.flush();
 }
 
+/// Un fichier par renvoi (`retour-1.bin`, `retour-2.bin`…) : Blender efface chacun après l'avoir lu,
+/// et on n'écrit jamais sur un fichier qu'il tient encore ouvert
 fn renvoyer(mesh: &Maillage, retour: &Path, n: &mut u32) -> Result<f64, String> {
     let t = Instant::now();
+    let stem = retour.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "retour".into());
+    let retour = &retour.with_file_name(format!("{stem}-{}.bin", *n + 1));
     ecrire_retour(mesh, retour)?;
     *n += 1;
     let ms = t.elapsed().as_secs_f64() * 1000.0;

@@ -19,7 +19,7 @@ from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from mathutils import Matrix, Vector
 
-from . import journal, maillage, reglages
+from . import journal, maillage, pont, reglages
 from .moteur import ErreurMoteur, Moteur, matrice
 
 # ---------- état ----------
@@ -1005,11 +1005,66 @@ class VIEW3D_PT_aryadne(bpy.types.Panel):
         l.operator("aryadne.scene_lourde", icon="MESH_UVSPHERE")
 
 
+class ARYADNE_OT_pont_envoyer(bpy.types.Operator):
+    bl_idname = "aryadne.pont_envoyer"
+    bl_label = "Sculpter dans Aryadne"
+    bl_description = "Ouvre l'objet actif dans la fenêtre de sculpture d'Aryadne, faite pour des millions de points. Son bouton « Renvoyer à Blender » met ce maillage à jour (UV, matériaux et modificateurs restent)"
+    bl_options = {"REGISTER"}
+
+    essai: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        o = context.object
+        return o is not None and o.type == "MESH"
+
+    def execute(self, context):
+        try:
+            s = pont.envoyer(context.object, chemin_exe(), self.essai or None)
+        except (RuntimeError, OSError) as e:
+            self.report({"WARNING"}, str(e))
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Envoyé à Aryadne (%.0f ms)" % s.mesures["blender_ms"])
+        return {"FINISHED"}
+
+
+def entete_pont(self, context):
+    """Une icône discrète dans l'en-tête de la vue 3D, allumée quand l'objet est ouvert dans Aryadne."""
+    o = context.object
+    if o is None or o.type != "MESH":
+        return
+    self.layout.operator("aryadne.pont_envoyer", text="", icon="SCULPTMODE_HLT", depress=pont.session_de(o) is not None)
+
+
+class VIEW3D_PT_aryadne_pont(bpy.types.Panel):
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Aryadne"
+    bl_label = "Pont de sculpture"
+
+    def draw(self, context):
+        l = self.layout
+        o = context.object
+        ouvert = pont.session_de(o)
+        l.operator("aryadne.pont_envoyer", icon="SCULPTMODE_HLT", depress=ouvert is not None)
+        c = l.column(align=True)
+        if ouvert is not None:
+            c.label(text="Ouvert dans Aryadne", icon="CHECKMARK")
+        d = pont.DERNIER
+        if d.get("blender_ms") is not None:
+            c.label(text="Envoi : %.0f ms" % d["blender_ms"])
+        if d.get("retour_ms") is not None:
+            c.label(text="Retour : %.0f ms" % d["retour_ms"])
+        if pont.MESSAGES:
+            niveau, texte = pont.MESSAGES[-1]
+            c.label(text=texte, icon="INFO" if niveau == "INFO" else "ERROR")
+
+
 def menu_ajout(self, context):
     self.layout.operator("aryadne.scene_lourde", text="Sphère lourde (Aryadne)", icon="MESH_UVSPHERE")
 
 
-CLASSES = (AryadnePreferences, ARYADNE_OT_signaler, ARYADNE_OT_demarrer, ARYADNE_OT_arreter, ARYADNE_OT_scene_lourde, VIEW3D_PT_aryadne)
+CLASSES = (AryadnePreferences, ARYADNE_OT_signaler, ARYADNE_OT_demarrer, ARYADNE_OT_arreter, ARYADNE_OT_scene_lourde, ARYADNE_OT_pont_envoyer, VIEW3D_PT_aryadne, VIEW3D_PT_aryadne_pont)
 HANDLERS = (
     (bpy.app.handlers.depsgraph_update_post, apres_depsgraph),
     (bpy.app.handlers.save_pre, avant_sauvegarde),
@@ -1033,6 +1088,7 @@ def register():
             liste.append(f)
     G.handle = bpy.types.SpaceView3D.draw_handler_add(dessiner, (), "WINDOW", "POST_VIEW")
     bpy.types.VIEW3D_MT_mesh_add.append(menu_ajout)
+    bpy.types.VIEW3D_HT_header.append(entete_pont)
     try:
         journal.actif[0] = bool(prefs().journal)
     except Exception:
@@ -1061,6 +1117,8 @@ def unregister():
         if f in liste:
             liste.remove(f)
     bpy.types.VIEW3D_MT_mesh_add.remove(menu_ajout)
+    bpy.types.VIEW3D_HT_header.remove(entete_pont)
+    pont.fermer_tout()
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
     G.vues.clear()
